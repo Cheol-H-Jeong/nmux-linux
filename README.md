@@ -10,7 +10,7 @@
 ## 핵심 기능
 
 - **프로젝트별 tmux window**: 한 프로젝트를 한 window로 열고 전환합니다.
-- **클릭 가능한 사이드바**: 열려 있는 프로젝트, 닫힌 프로젝트, 새 프로젝트를 표시합니다.
+- **잠긴 프레임 사이드바**: 프로젝트 상태를 보여주되 pane 클릭/경계 드래그로 구조가 바뀌지 않게 고정합니다.
 - **작업 상태 표시**: 실행 중/완료/실패/입력 필요 상태를 사이드바에 표시합니다.
 - **사이드바 깜빡임 완화**: 전체 화면 clear를 줄이고 synchronized output으로 부드럽게 갱신합니다.
 - **omx HUD pane 정리**: `omx hud --watch`가 아래 pane을 만들면 `clean-omx-hud`/`fix-layout`으로 정리합니다.
@@ -58,7 +58,7 @@ nmux-linux preview --cmd '<cmd>'   # 오른쪽 pane에서 명령 실행
 
 - **Claude Code hooks**: 작업 시작/완료/알림 상태를 사이드바에 반영합니다.
 - **Codex / omx**: HUD pane 생성을 억제하고, stale HUD pane을 정리합니다.
-- **tmux mouse**: 사이드바 클릭으로 window 전환/닫기/열기를 수행합니다.
+- **tmux frame lock**: 세션 mouse를 끄고 `M-1..9`, `prefix C`, `prefix X` 같은 키보드 제어만 의도된 조작면으로 둡니다.
 
 자세한 내용은 [`doc/INTEGRATIONS.md`](doc/INTEGRATIONS.md)를 참고하세요.
 

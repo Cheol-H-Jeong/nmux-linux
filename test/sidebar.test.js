@@ -31,6 +31,22 @@ test('normalizeRows suppresses stale or unstamped running status', () => {
   assert.equal(rows[3].s, 'failed');
 });
 
+test('pending Munocode work stays visible while fresh and expires when abandoned', () => {
+  const now = 1_000_000;
+  assert.equal(sidebar.normalizeStatus('pending', String(now - 1000), now), 'pending');
+  assert.equal(sidebar.normalizeStatus('pending', String(now - sidebar.RUNNING_STALE_MS - 1), now), 'idle');
+  assert.equal(sidebar.normalizeStatus('pending', undefined, now), 'idle');
+  assert.match(sidebar.icon('pending'), /•/);
+  assert.doesNotMatch(sidebar.icon('pending'), new RegExp(sidebar.SPINNER.join('|')));
+});
+
+test('completed authoritative work renders a stable done marker', () => {
+  const now = 1_000_000;
+  assert.equal(sidebar.normalizeStatus('done', String(now - sidebar.RUNNING_STALE_MS - 1), now), 'done');
+  assert.match(sidebar.icon('done'), /✓/);
+  assert.doesNotMatch(sidebar.icon('done'), new RegExp(sidebar.SPINNER.join('|')));
+});
+
 test('buildSidebarFrame is deterministic and keeps clickmap stable across spinner frames', () => {
   const input = {
     rows: [{ i: '1', n: 'proj-a', a: true, s: 'running', p: 'proj-a', m: '' }],
@@ -65,7 +81,7 @@ test('spinner-only repaint changes exactly one rendered line (no footer flicker)
   assert.equal(changed.length, 1, 'only the spinner row differs between frames');
   // The footer hint lines must be byte-identical so the incremental
   // repaint never touches them (root cause of the flickering footer).
-  const footer = l => /click row=switch|close window|prefix/.test(l);
+  const footer = l => /frame mouse locked|M-1..9|prefix/.test(l);
   assert.deepEqual(a.lines.filter(footer), b.lines.filter(footer));
 });
 
@@ -184,7 +200,7 @@ test('new project overflow renders separate more row', () => {
   const discover = Array.from({ length: 25 }, (_, i) => ({ name: 'new-' + i, mtime: 100 - i }));
   const out = sidebar.buildSidebarFrame({ rows: [], registry: [], discover, width: 30, height: 24 });
   const body = stripAnsi(out.body);
-  assert.match(body, /new \(click to start\)/);
+  assert.match(body, /new \(prefix C to add\)/);
   assert.match(body, /\.\.\. \d+ more/);
   assert.match(out.clickmap, /\tmore-new\t-\t0/);
 });

@@ -16,6 +16,7 @@ const CLICKMAP_DIR = path.join(CONFIG_DIR, 'clickmaps');  // one file per sideba
 const SESSION = 'nmux-linux';
 const PICKER_DIR = path.join(CONFIG_DIR, 'pickers');
 
+const MUNOCODE_LEASE_DIR = path.join(CONFIG_DIR, 'munocode-work');
 const SIDEBAR_WIDTH = 26;
 const SIDEBAR_MIN_WIDTH = 16;
 const SIDEBAR_COMPACT_WIDTH = 20;
@@ -28,12 +29,26 @@ const SUB_MIN_WIDTH = 40;
 const MAIN_WIDTH = 120;    // fixed main coding pane width
 const RIGHT_WIDTH = 40;    // fixed status/bash column width
 const PANE_BORDERS = 3;    // cells the vertical borders consume between columns
+// A role-less pane this narrow is never intentional in the fixed-core layout.
+// It is the tell-tale of an orphaned sliver (a former sub/bash pane whose nmux
+// title was clobbered by an agent's terminal-title escape, or lost to a split/
+// title race) that no resize pass ever sizes — the "shattered window" symptom.
+const ORPHAN_SLIVER_MAX = 8;
 // Smallest window the fixed core needs. The window is pinned to at least this
 // width (window-size manual) so a narrower client is cropped rather than
 // allowed to shrink main; the window only ever GROWS (wider monitor), never
 // shrinks, which is what prevents the reflow stall on reconnect.
 const CANONICAL_MIN_WIDTH = SIDEBAR_WIDTH + MAIN_WIDTH + RIGHT_WIDTH + PANE_BORDERS;
 const CANONICAL_MIN_HEIGHT = 45;
+// Optional right-side columns. On a monitor wider than the fixed 16:9 core, the
+// slack is filled with N FIXED-WIDTH shell columns that snap in whole: a wider
+// screen adds another column, a narrower one removes the rightmost. Because every
+// column is a fixed width, adding/removing one never resizes any of the four core
+// panes, so their text never reflows. Width that does not complete a whole column
+// is left as blank terminal margin (the window is pinned to core + N*column, which
+// is <= the client). Tunable: raise SUB_COL_WIDTH for roomier (but fewer) columns.
+const SUB_COL_WIDTH = 90;                 // fixed width of each optional column
+const SUB_COL_COST = SUB_COL_WIDTH + 1;   // + the vertical border on its left
 const SCAN_ROOTS = [path.join(HOME, 'projects'), path.join(HOME, 'projects', 'private')];
 
 function clampInt(n, min, max) {
@@ -102,6 +117,21 @@ function computeResponsiveLayout(winW, winH, configuredSidebar = SIDEBAR_WIDTH, 
   return { mode, total, sidebarWidth, mainWidth, rightWidth, subWidth, subCount, canFullSub };
 }
 
+// How many fixed-width optional columns fit in the slack beyond the fixed core.
+// Works on either a client width or an already-pinned window width, because the
+// window is only ever pinned to core + a whole number of columns.
+function subColumnCount(widthCells) {
+  const slack = (Number(widthCells) || 0) - CANONICAL_MIN_WIDTH;
+  if (!Number.isFinite(slack) || slack < SUB_COL_COST) return 0;
+  return Math.floor(slack / SUB_COL_COST);
+}
+// The window width that exactly holds the fixed core + N whole optional columns
+// (never a partial column — the remainder stays blank margin, so no pane is ever
+// a ragged width that would reflow).
+function pinnedWindowWidth(widthCells) {
+  return CANONICAL_MIN_WIDTH + subColumnCount(widthCells) * SUB_COL_COST;
+}
+
 // Resolve own install location from argv[1] so a non-default --prefix
 // (e.g. /opt/nmux-linux/bin/nmux-linux) still spawns the right helper.
 function __resolveSelfDir() {
@@ -168,7 +198,7 @@ Usage:
   nmux-linux disable-omx-hud       patch omx reconcile.js + set NMUX_LINUX_DISABLE_HUD=1
                              so omx stops auto-spawning the bottom HUD pane
   nmux-linux save-state            persist current open-windows
-  nmux-linux notify --project N --status done|failed|need-input|running [--message M]
+  nmux-linux notify --project N --status idle|pending|running|done|failed|need-input [--source munocode] [--message M]
   nmux-linux notify-current --status ...   resolve project from current TMUX pane
   nmux-linux add <name> <path>     append project to registry
   nmux-linux rm <name>             remove project from registry
@@ -194,6 +224,9 @@ function which(bin) {
 function shEsc(s) { return `'${String(s).replace(/'/g, `'\\''`)}'`; }
 
 const RUNNING_STATUS_STALE_MS = 45_000;
+const AUTHORITATIVE_STATUS_STALE_MS = 45_000;
+const MUNOCODE_STATE_PRECEDENCE = { idle: 0, done: 1, pending: 2, running: 3 };
+const AUTHORITATIVE_FUTURE_SKEW_MS = 5_000;
 
 function setWindowStatus(target, status, message, opts = {}) {
   tmux(['set-window-option', '-t', target, '@nmuxlinux_status', status], opts);
@@ -203,11 +236,106 @@ function setWindowStatus(target, status, message, opts = {}) {
   tmux(['set-window-option', '-t', target, '@nmuxlinux_status_at', String(Date.now())], opts);
 }
 
+function clearAuthoritativeWindowSource(target, opts = {}) {
+  tmux(['set-window-option', '-u', '-t', target, '@nmuxlinux_status_source'], opts);
+  tmux(['set-window-option', '-u', '-t', target, '@nmuxlinux_status_source_at'], opts);
+}
+
+function leaseKey(value) {
+  return Buffer.from(String(value || 'unknown'), 'utf8').toString('base64url');
+}
+
+function munocodeLeaseFile(project, instance) {
+  return path.join(MUNOCODE_LEASE_DIR, leaseKey(project), leaseKey(instance) + '.json');
+}
+
+function acquireLeaseLock(file) {
+  const lockFile = file + '.lock';
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  for (let attempt = 0; attempt < 100; attempt++) {
+    try {
+      return { fd: fs.openSync(lockFile, 'wx'), file: lockFile };
+    } catch (error) {
+      if (!error || error.code !== 'EEXIST') throw error;
+      Atomics.wait(sleeper, 0, 0, 5);
+    }
+  }
+  throw new Error(`timed out locking Munocode work lease: ${file}`);
+}
+
+function releaseLeaseLock(lock) {
+  if (!lock) return;
+  try { fs.closeSync(lock.fd); } catch {}
+  try { fs.unlinkSync(lock.file); } catch {}
+}
+
+function aggregateMunocodeWorkState(project, now = Date.now()) {
+  const dir = path.dirname(munocodeLeaseFile(project, 'lease'));
+  let entries;
+  try { entries = fs.readdirSync(dir); } catch { return null; }
+  let best = null;
+  for (const name of entries) {
+    if (!name.endsWith('.json')) continue;
+    const file = path.join(dir, name);
+    let lease;
+    try { lease = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { continue; }
+    const at = Number(lease.at);
+    if (!Number.isFinite(at) || at > now + AUTHORITATIVE_FUTURE_SKEW_MS || now - at > AUTHORITATIVE_STATUS_STALE_MS) {
+      continue;
+    }
+    const status = String(lease.status || 'idle');
+    if (!(status in MUNOCODE_STATE_PRECEDENCE)) continue;
+    if (!best || MUNOCODE_STATE_PRECEDENCE[status] > MUNOCODE_STATE_PRECEDENCE[best.status]) {
+      best = { status, at };
+    } else if (best.status === status && at > best.at) {
+      best.at = at;
+    }
+  }
+  return best;
+}
+
+function setMunocodeWindowStatus(target, project, instance, status, message, publishedAt, opts = {}) {
+  const requestedAt = Number(publishedAt);
+  const wallNow = Date.now();
+  if (Number.isFinite(requestedAt) && requestedAt > wallNow + AUTHORITATIVE_FUTURE_SKEW_MS) return;
+  const at = Number.isFinite(requestedAt) && requestedAt > 0 ? requestedAt : wallNow;
+  const file = munocodeLeaseFile(project, instance);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const lock = acquireLeaseLock(file);
+  try {
+    let previousAt = 0;
+    try { previousAt = Number(JSON.parse(fs.readFileSync(file, 'utf8')).at) || 0; } catch {}
+    if (at < previousAt) return;
+    writeAtomic(file, JSON.stringify({ status, at }) + '\n');
+  } finally {
+    releaseLeaseLock(lock);
+  }
+  const aggregate = aggregateMunocodeWorkState(project, Date.now());
+  const effective = aggregate ? aggregate.status : 'idle';
+  setWindowStatus(target, effective, message, opts);
+  tmux(['set-window-option', '-t', target, '@nmuxlinux_status_source', 'munocode'], opts);
+  tmux(['set-window-option', '-t', target, '@nmuxlinux_status_source_at', String(aggregate?.at || at)], opts);
+}
+
 function runningStatusIsFresh(target) {
   const atStr = tmux(['show-window-options', '-t', target, '-v', '@nmuxlinux_status_at'],
     { allowFail: true }).trim();
   const at = parseInt(atStr, 10);
   return Number.isFinite(at) && at > 0 && Date.now() - at <= RUNNING_STATUS_STALE_MS;
+}
+
+function authoritativeStatusIsFresh(target) {
+  const out = tmux(['show-window-options', '-t', target, '-v', '@nmuxlinux_status_source_at'],
+    { allowFail: true }).trim();
+  const at = parseInt(out, 10);
+  const age = Date.now() - at;
+  return Number.isFinite(at) && at > 0 && age >= -AUTHORITATIVE_FUTURE_SKEW_MS && age <= AUTHORITATIVE_STATUS_STALE_MS;
+}
+
+function hasFreshAuthoritativeStatus(target) {
+  const source = tmux(['show-window-options', '-t', target, '-v', '@nmuxlinux_status_source'],
+    { allowFail: true }).trim();
+  return source === 'munocode' && authoritativeStatusIsFresh(target);
 }
 
 // ---------- config / state ----------
@@ -337,13 +465,12 @@ function applyTmuxLines(lines) {
 }
 
 function installBindings(session) {
-  // Wheel routing conditions. `special` = sidebar pane (swallow the wheel)
-  // or a status pane (forward the wheel to the overlay daemon); only these
-  // need the node helper. `passthru` = the pane is already in copy-mode or
-  // the running app requested mouse tracking, so the wheel should be sent
-  // to it rather than entering copy-mode.
-  const wheelSpecialCond = `#{&&:#{==:#{session_name},${session}},#{||:#{==:#{pane_title},nmux-linux-sidebar},#{m:*-status,#{pane_title}}}}`;
-  const wheelPassthruCond = `#{||:#{pane_in_mode},#{mouse_any_flag}}`;
+  // Frame lock: nmux-linux owns the sidebar/main/status/bash geometry. Mouse
+  // mode stays ON so the sidebar/status rows stay clickable and plain drags
+  // still copy (via the copy-mode -> wl-copy chain in ~/.tmux.conf). Only the
+  // border-drag RESIZE gesture is neutralized below (unbind MouseDrag1Border)
+  // so the fixed frame can't be dragged out of shape. Keyboard nav
+  // (M-1..9, prefix C, prefix X) remains available too.
   const lines = [
     // Session-level
     `set-option -t ${session} status off`,
@@ -378,58 +505,18 @@ function installBindings(session) {
     // ~/.local/lib/node_modules/oh-my-codex/dist/hud/reconcile.js.
     `set-environment -t ${session} NMUX_LINUX_DISABLE_HUD 1`,
 
-    // Mouse on sidebar pane → nmux-linux click <y> <x>.
-    // Bound to MouseUp1Pane (not MouseDown1Pane) so drag-selection still
-    // works: MouseDrag1Pane fires copy-mode -M, copy-mode captures the
-    // rest of the gesture, and MouseUp1Pane in the root table is bypassed.
-    // A bare tap (down+up no drag) keeps reaching us, fires the click
-    // handler. MouseDown1Pane is explicitly re-asserted to tmux's stock
-    // `select-pane -t=` so a refresh after the binding moved from
-    // MouseDown→MouseUp doesn't leave behind a stale ours-only mapping.
-    //
-    // `-b` is critical: without it, run-shell blocks the entire tmux
-    // server for the click handler's lifetime (~30-100ms). Backgrounded
-    // hooks (fix-layout, clear-status) plus user input pile up behind
-    // each click, so a burst of clicks feels "stuck" for half a second
-    // and then catches up all at once. Backgrounding makes the binding
-    // fire-and-forget — the user's next click is processed immediately.
-    `bind-key -T root MouseDown1Pane select-pane -t=`,
-    // 3-way click routing dispatched via node — nested tmux
-    // if-shell with double quotes inside its branch strings can't
-    // be parsed by tmux (treated as "too many arguments"), so we
-    // do the routing in JS.
-    //
-    // Only the pane-id (#{pane_id}, always a safe `%<n>` token) and
-    // numeric mouse coords ride the command line. session_name and
-    // pane_title are resolved from the pane-id INSIDE node (see the
-    // `mouseup` handler) — passing #{pane_title} verbatim let a pane
-    // title carrying spaces, a single quote, or leaked Kitty-graphics
-    // (APC) bytes word-split the arguments or break the binding's
-    // shell parsing entirely (issue #11).
-    `bind-key -T root MouseUp1Pane run-shell -b '${NMUX_RUN} mouseup #{pane_id} #{mouse_y} #{mouse_x}'`,
-
-    // Wheel routing. Only the sidebar (swallow) and status panes (forward
-    // the wheel to the overlay daemon) go through node — they are rare, so
-    // a node spawn there is fine. The HOT path — wheel on the main / sub /
-    // bash panes — is handled NATIVELY by tmux so scroll-up enters copy-mode
-    // instantly instead of waiting ~150ms for a node cold start on every
-    // wheel tick. Brace blocks (tmux 3.0+) sidestep the nested-quote parsing
-    // that previously forced all-node routing.
-    `bind-key -T root WheelUpPane if-shell -F "${wheelSpecialCond}" { run-shell -b "${NMUX_RUN} wheel up #{pane_id} #{pane_in_mode} #{mouse_any_flag}" } { if-shell -F "${wheelPassthruCond}" { send-keys -M } { copy-mode -e } }`,
-    `bind-key -T root WheelDownPane if-shell -F "${wheelSpecialCond}" { run-shell -b "${NMUX_RUN} wheel down #{pane_id} #{pane_in_mode} #{mouse_any_flag}" } { send-keys -M }`,
-
-    // Double-click on a non-sidebar nmux-linux pane fires only the URL
-    // launcher (background): capture pane wrap-joined, find the URL on
-    // the clicked visual row (incl. wrapped halves), xdg-open + wl-copy.
-    // We deliberately do NOT chain the stock copy-mode -H ; select-word
-    // ; run-shell -d 0.3 ; copy-pipe-and-cancel sequence — that 0.3s
-    // window leaves the pane in copy-mode-vi where any subsequent
-    // keystroke (f, ;, t, ,, /, ?) gets interpreted as a vi-jump
-    // command, popping the "(jump forward)" prompt and absorbing all
-    // following clicks until cancelled. Word-copy via double-click is
-    // sacrificed; drag-select still works through the wlcopy --join
-    // helper for any text-grab need.
-    `bind-key -T root DoubleClick1Pane select-pane -t= \\; if-shell -F "#{&&:#{==:#{session_name},${session}},#{!=:#{pane_title},nmux-linux-sidebar}}" "run-shell -b '${NMUX_RUN} click-url #{pane_id} #{mouse_y}'" ""`,
+    // Sidebar click routing: a click on the sidebar pane resolves to a menu
+    // action via that pane's clickmap (nmux click <y> <x> <pane>); a click in
+    // any other pane just focuses it. tmux passes the pane under the cursor as
+    // #{pane_id}, so a click in pane A is never matched against pane B's map.
+    `bind-key -T root MouseDown1Pane if-shell -F "#{&&:#{==:#{session_name},${session}},#{==:#{pane_title},nmux-linux-sidebar}}" "run-shell '${NMUX_RUN} click #{mouse_y} #{mouse_x} #{pane_id}'" "select-pane -t="`,
+    // Frame lock: allow live border dragging, but snap the CORE frame back on
+    // release. repinCore restores sidebar + status/bash to canonical widths and
+    // deliberately leaves main/sub alone, so a wide sub column the user widened
+    // by dragging STAYS widened while the fixed core never drifts. Scoped to the
+    // nmux session so other sessions keep normal resize.
+    `bind-key -T root MouseDrag1Border resize-pane -M`,
+    `bind-key -T root MouseDragEnd1Border if-shell -F "#{==:#{session_name},${session}}" "run-shell -b '${NMUX_RUN} repin-core'" ""`,
 
     // Prefix
     `bind-key -T prefix C run-shell "${NMUX_RUN} prompt"`,
@@ -449,14 +536,10 @@ function installBindings(session) {
     `set-hook -g client-attached "run-shell -b 'NMUX_LINUX_HOOK_SESSION=#{session_name} ${NMUX_RUN} fix-layout >/dev/null 2>&1 || true'"`,
     `set-hook -g client-resized "run-shell -b 'NMUX_LINUX_HOOK_SESSION=#{session_name} ${NMUX_RUN} fix-layout >/dev/null 2>&1 || true'"`,
     `set-hook -g window-resized "run-shell -b 'NMUX_LINUX_HOOK_SESSION=#{session_name} ${NMUX_RUN} fix-layout >/dev/null 2>&1 || true'"`,
-    // Manual border drag: the sidebar, right (progress) column and the
-    // wide-screen sub pane all have fixed widths — only main is meant to be
-    // user-resizable. When a drag ends, re-pin the fixed panes so dragging
-    // any border just trades cells with main and never leaves the auxiliary
-    // text areas shifted/shaking. MouseDragEnd1Border is a one-shot user
-    // gesture (not emitted by fix-layout's own resize-pane), so unlike
-    // after-resize-pane it cannot cause a hook-storm.
-    `bind-key -T root MouseDragEnd1Border run-shell -b "NMUX_LINUX_HOOK_SESSION=#{session_name} ${NMUX_RUN} fix-layout >/dev/null 2>&1 || true"`,
+
+    // SIZE LOCK: border drags are allowed live but the core frame snaps back on
+    // release via the MouseDrag1Border/MouseDragEnd1Border repin-core pair above;
+    // hook-based layout repair remains the supported path for attach/resize.
     // Avoid after-split-window for fix-layout: layout repair itself uses
     // split-window, so this hook can recurse and create duplicate status panes.
     // Unset the old global hook installed by earlier nmux-linux versions.
@@ -510,6 +593,25 @@ function buildWindow(cfg, project, isFirst) {
   // fixed window width (window-size is manual, issue #21).
   pinWindowSizes(cfg.session);
   buildLayout(cfg, target, project, cwd, shell);
+  // Add the fixed-width optional columns for the current monitor width (no-op on
+  // a core-only screen). Also re-converges the fresh window's core widths.
+  fixLayout();
+}
+
+// Build the `bash -lc` command that runs the task-overlay daemon in a pane AND
+// self-titles that pane via OSC-2 (`\033]2;<title>\033\\`) the instant its shell
+// starts. The `-status` title is what identifies a pane as the status pane;
+// setting it from inside the pane — in addition to the select-pane -T that
+// follows the split — closes the window between split-window and select-pane -T
+// during which a concurrently-fired fix-layout hook would see an *untitled*
+// overlay pane, conclude "no status pane exists", and split a SECOND one (the
+// duplicate-status-pane bug). Mirrors the webview pane's self-title.
+function taskOverlayPaneCmd(cwd, title) {
+  const run = `exec ${NODE_BIN} ${NMUX_BIN} task-overlay --cwd ${shQuote(cwd)}`;
+  const inner = title
+    ? `printf '\\033]2;%s\\033\\\\' ${shQuote(title)}; ${run}`
+    : run;
+  return `bash -lc ${shEsc(inner)}`;
 }
 
 function buildLayout(cfg, target, project, cwd, shell) {
@@ -545,18 +647,16 @@ function buildLayout(cfg, target, project, cwd, shell) {
   const TITLE_STATUS = paneTitleFor(project.name, 'status');
   const TITLE_BASH = paneTitleFor(project.name, 'bash');
 
-  if (plan.subWidth > 0) {
-    // Step 1: from main, split → sub at far right.
-    tmux(['split-window', '-t', target, '-h', '-l', String(plan.subWidth), '-c', cwd, shell],
-      { allowFail: true });
-    tmux(['select-pane', '-t', target, '-T', TITLE_SUB], { allowFail: true });
-    tmux(['select-pane', '-t', target, '-L'], { allowFail: true });
-  }
+  // Optional right-side columns are NOT created here: buildLayout only lays down
+  // the fixed core (sidebar | main | status | bash). The fixLayout() call right
+  // after open (and every resize hook) adds/removes the fixed-width columns via
+  // ensureSubColumns, so a new window on a wide monitor fills in immediately.
+  void TITLE_SUB;
 
   // Step 2: from main, split → status pane (status column ends up
   // between main and sub on wide, or at the far right on 16:9).
   tmux(['split-window', '-t', target, '-h', '-l', String(plan.rightWidth), '-c', cwd,
-        `bash -lc ${shEsc(`exec ${NODE_BIN} ${NMUX_BIN} task-overlay --cwd ${shQuote(cwd)}`)}`],
+        taskOverlayPaneCmd(cwd, TITLE_STATUS)],
     { allowFail: true });
   tmux(['select-pane', '-t', target, '-T', TITLE_STATUS], { allowFail: true });
 
@@ -644,15 +744,10 @@ function relayoutCurrent() {
     hasRight: true,
     wantSub: true,
   });
-  if (planR.subWidth > 0) {
-    tmux(['split-window', '-t', main.pid, '-h', '-l', String(planR.subWidth), '-c', cwd, shell],
-      { allowFail: true });
-    tmux(['select-pane', '-t', target, '-T', paneTitleFor(projName, 'sub')],
-      { allowFail: true });
-    tmux(['select-pane', '-t', main.pid], { allowFail: true });
-  }
+  // Optional columns are added by the fixLayout() call at the end (and by resize
+  // hooks), not here — relayout only rebuilds the fixed core.
   tmux(['split-window', '-t', main.pid, '-h', '-l', String(planR.rightWidth), '-c', cwd,
-    `bash -lc ${shEsc(`exec ${NODE_BIN} ${NMUX_BIN} task-overlay --cwd ${shQuote(cwd)}`)}`],
+    taskOverlayPaneCmd(cwd, paneTitleFor(projName, 'status'))],
     { allowFail: true });
   tmux(['select-pane', '-t', target, '-T', paneTitleFor(projName, 'status')],
     { allowFail: true });
@@ -661,6 +756,7 @@ function relayoutCurrent() {
   tmux(['select-pane', '-t', target, '-T', paneTitleFor(projName, 'bash')],
     { allowFail: true });
   tmux(['select-pane', '-t', main.pid], { allowFail: true });
+  fixLayout();
   console.log('relayout done');
 }
 
@@ -1149,30 +1245,142 @@ function resizePaneWidth(pid, width, currentWidth) {
   tmux(['resize-pane', '-t', pid, '-x', String(w)], { allowFail: true });
 }
 
+// The main coding ("command") pane. Coding agents (gjc/claude/codex) overwrite
+// its pane_title with their own terminal title, so it usually has NO recognizable
+// role. Picking the "first role-less pane" is therefore order-dependent: when an
+// orphaned sliver sorts ahead of the real main, the sliver gets sized to 120 and
+// the real command pane collapses to a few cells — "명령창이 안 보인다". Width is
+// decisive instead: the real main is canonical-wide while an orphan is only a few
+// cells, so the WIDEST role-less non-sidebar pane is always the genuine main.
+function pickMainPane(panes) {
+  const explicit = (panes || []).find(p => paneRoleOf(p.title) === 'main');
+  if (explicit) return explicit;
+  const cands = (panes || []).filter(p => !p.isSidebar && !isReservedPaneTitle(p.title));
+  if (!cands.length) return null;
+  return cands.reduce((a, b) => ((Number(b.width) || 0) > (Number(a.width) || 0) ? b : a));
+}
+
+// Bare interactive shells — a pane running only one of these (or nothing) holds
+// no user work, so it is safe to reap when it has degenerated into an orphan.
+const SHELL_BASENAMES = new Set(['bash', 'sh', 'zsh', 'fish', 'dash', 'ash', '']);
+
+// Which panes in a window are orphan slivers safe to reap. A managed window holds
+// exactly sidebar | main | status | bash [| sub]; every other pane is role-less.
+// The canonical main is ALSO role-less once its title is clobbered, so pickMainPane
+// (widest) identifies and spares it. A remaining role-less pane is reaped only when
+// it is BOTH a collapsed sliver (<= ORPHAN_SLIVER_MAX cols) AND a bare idle shell,
+// so a pane running the user's work is never killed. Pure/testable — returns ids.
+function orphanPanesToReap(info) {
+  if (!info || !Array.isArray(info.panes) || info.panes.length <= 1) return [];
+  const main = pickMainPane(info.panes);
+  const out = [];
+  for (const p of info.panes) {
+    if (p.isSidebar) continue;
+    if (main && p.pid === main.pid) continue;
+    if (paneRoleOf(p.title) !== null) continue; // sidebar/status/bash/sub/webview/main — managed
+    const cmd = String(p.paneCmd || '').split('/').pop();
+    const w = Number(p.width);
+    const sliver = Number.isFinite(w) && w <= ORPHAN_SLIVER_MAX;
+    if (SHELL_BASENAMES.has(cmd) && sliver) out.push(p.pid);
+  }
+  return out;
+}
+
+function reapOrphanPanes(cfg, info) {
+  for (const pid of orphanPanesToReap(info)) {
+    tmux(['kill-pane', '-t', pid], { allowFail: true });
+    info.panes = info.panes.filter(x => x.pid !== pid);
+  }
+}
+
 function convergeResponsiveWindowLayout(cfg, info) {
   if (!info || !info.panes || !info.panes.length) return;
   const sidebar = info.panes.find(p => p.isSidebar);
-  const main = info.panes.find(p => paneRoleOf(p.title) === 'main')
-    || info.panes.find(p => !p.isSidebar && !isReservedPaneTitle(p.title));
+  const main = pickMainPane(info.panes);
   const status = info.panes.find(p => paneRoleOf(p.title) === 'status')
     || info.panes.find(p => paneRoleOf(p.title) === 'webview');
   const bash = info.panes.find(p => paneRoleOf(p.title) === 'bash');
-  const sub = info.panes.find(p => paneRoleOf(p.title) === 'sub');
+  const subs = info.panes.filter(p => paneRoleOf(p.title) === 'sub');
   const plan = computeResponsiveLayout(info.winW, info.winH, cfg.sidebarWidth || SIDEBAR_WIDTH, {
     hasRight: !!(status || bash),
-    hasSub: !!sub,
+    hasSub: subs.length > 0,
     wantSub: true,
   });
 
   // Two passes converge better because tmux redistributes cells from
-  // neighbouring panes on every absolute resize.
+  // neighbouring panes on every absolute resize. Core panes get their fixed
+  // widths; every optional column is pinned to the same fixed SUB_COL_WIDTH so
+  // none of them (or the core) reflows once settled.
   for (let pass = 0; pass < 2; pass++) {
     if (sidebar) resizePaneWidth(sidebar.pid, plan.sidebarWidth, sidebar.width);
     if (main) resizePaneWidth(main.pid, plan.mainWidth, main.width);
-    if (sub) resizePaneWidth(sub.pid, plan.subWidth || 1, sub.width);
+    if (status) resizePaneWidth(status.pid, plan.rightWidth || 1, status.width);
+    if (bash) resizePaneWidth(bash.pid, plan.rightWidth || 1, bash.width);
+    for (const s of subs) resizePaneWidth(s.pid, SUB_COL_WIDTH, s.width);
+  }
+}
+
+// Core-only re-pin used by the mouse border-drag-end hook. Restores the fixed
+// core frame — sidebar + the status/bash right column snap back to their
+// canonical widths — but deliberately does NOT touch main or the optional sub
+// columns. Because window-size is `manual` (fixed total width), main just
+// absorbs whatever the fixed core leaves, so a sub column the user widened by
+// dragging its border STAYS widened. Only the full `fix-layout` (재조정 button)
+// resets sub widths to canonical.
+function repinCore(cfg, info) {
+  if (!info || !info.panes || !info.panes.length) return;
+  const sidebar = info.panes.find(p => p.isSidebar);
+  const status = info.panes.find(p => paneRoleOf(p.title) === 'status')
+    || info.panes.find(p => paneRoleOf(p.title) === 'webview');
+  const bash = info.panes.find(p => paneRoleOf(p.title) === 'bash');
+  const subs = info.panes.filter(p => paneRoleOf(p.title) === 'sub');
+  const plan = computeResponsiveLayout(info.winW, info.winH, cfg.sidebarWidth || SIDEBAR_WIDTH, {
+    hasRight: !!(status || bash),
+    hasSub: subs.length > 0,
+    wantSub: true,
+  });
+  // Two passes: tmux redistributes cells from neighbours on every absolute
+  // resize, so one pass under-converges. Main is intentionally left unpinned.
+  for (let pass = 0; pass < 2; pass++) {
+    if (sidebar) resizePaneWidth(sidebar.pid, plan.sidebarWidth, sidebar.width);
     if (status) resizePaneWidth(status.pid, plan.rightWidth || 1, status.width);
     if (bash) resizePaneWidth(bash.pid, plan.rightWidth || 1, bash.width);
   }
+}
+
+// Re-pin only the CURRENT window's core after a border drag. Runs under the same
+// single-flight lock as fix-layout so it can never race a concurrent converge.
+// `list-panes -t SESSION` targets the session's active window — the one the user
+// just dragged in — so this is cheap (no full-session sweep) and leaves every
+// other window untouched.
+function repinCoreCurrentWindow() {
+  if (!sessionExists(SESSION)) return;
+  const lock = acquireFixLayoutLock();
+  if (lock == null) return;
+  try {
+    const cfg = loadConfig() || initConfig();
+    const sess = tmux(['display-message', '-p', '#{session_name}'], { allowFail: true }).trim();
+    if (sess !== SESSION) return;
+    const out = tmux(['list-panes', '-t', SESSION, '-F',
+      '#{window_index}\t#{pane_id}\t#{pane_title}\t#{pane_pid}\t#{pane_width}\t#{window_width}\t#{window_height}\t#{pane_current_path}'],
+      { allowFail: true });
+    let info = null;
+    for (const line of out.split('\n')) {
+      if (!line) continue;
+      const [widx, pid, title, ppid, widthStr, winWStr, winHStr, paneCwd] = line.split('\t');
+      if (!info) info = { idx: widx, winW: parseInt(winWStr, 10), winH: parseInt(winHStr, 10), panes: [] };
+      const isSidebar = title === 'nmux-linux-sidebar' || isSidebarPid(ppid);
+      info.panes.push({ pid, title, ppid, isSidebar, width: parseInt(widthStr, 10) || 0, paneCwd });
+    }
+    if (info) repinCore(cfg, info);
+  } finally { releaseFixLayoutLock(lock); }
+}
+
+// Detach every client viewing nmux-linux ("close" the view). The session and all
+// its project windows / agents keep running in the background; re-attaching later
+// restores everything. Distinct from `kill`, which destroys the whole session.
+function detachClient() {
+  spawnSync('tmux', ['detach-client', '-s', SESSION], { stdio: 'ignore' });
 }
 
 // Widest client currently attached to the session (0/0 when detached).
@@ -1191,13 +1399,20 @@ function widestAttachedClient(session) {
   return { w, h };
 }
 
-// Pin every window to a fixed canonical size (issue #21). window-size is
-// `manual`, so tmux never resizes windows on attach/detach. We resize each
-// window to the MAX of (canonical minimum, its current size, the widest
-// attached client) — i.e. the window only ever grows. It never shrinks, so a
-// reconnect from a smaller/different monitor does not resize (and therefore
-// does not reflow) the main pane. A wider monitor grows the window once and the
-// extra width lands in the sub column, never in main.
+// Pin every window to the fixed 16:9 core PLUS a whole number of fixed-width
+// optional columns (issue #21). window-size is `manual`, so tmux never resizes
+// windows on attach/detach by itself.
+//
+// WIDTH snaps to core + N*column, never to an arbitrary monitor width. The four
+// core panes therefore keep a constant width and their text never reflows in
+// steady state; only crossing a whole-column boundary (a genuinely different
+// monitor) adds or removes a column. The sub-column width remainder is left as
+// blank terminal margin. When detached we keep the current width rather than
+// reshaping blind.
+//
+// HEIGHT may follow the terminal. A vertical resize changes how many rows a pane
+// shows but never re-wraps its text, so tracking the client height costs nothing
+// and avoids cropping the bottom of the layout on a shorter terminal.
 function pinWindowSizes(session) {
   const client = widestAttachedClient(session);
   const out = tmux(['list-windows', '-t', session, '-F',
@@ -1208,8 +1423,12 @@ function pinWindowSizes(session) {
     if (!wid) continue;
     const curW = parseInt(wwStr, 10) || 0;
     const curH = parseInt(whStr, 10) || 0;
-    const targetW = Math.max(CANONICAL_MIN_WIDTH, curW, client.w || 0);
-    const targetH = Math.max(CANONICAL_MIN_HEIGHT, curH, client.h || 0);
+    const targetW = client.w > 0
+      ? pinnedWindowWidth(client.w)
+      : Math.max(CANONICAL_MIN_WIDTH, curW);
+    const targetH = client.h > 0
+      ? Math.max(CANONICAL_MIN_HEIGHT, client.h)
+      : Math.max(CANONICAL_MIN_HEIGHT, curH);
     if (targetW !== curW || targetH !== curH) {
       tmux(['resize-window', '-t', wid, '-x', String(targetW), '-y', String(targetH)],
         { allowFail: true });
@@ -1217,14 +1436,47 @@ function pinWindowSizes(session) {
   }
 }
 
+const FIX_LAYOUT_LOCK = path.join(CONFIG_DIR, 'fix-layout.lock');
+const FIX_LAYOUT_LOCK_STALE_MS = 30000;
+// Single-flight guard. fix-layout mutates the layout (resize-window / split-window)
+// and the client-/window-resized hooks re-invoke fix-layout on exactly those
+// mutations. Without mutual exclusion, one monitor change fans out into a storm of
+// concurrent fix-layouts that each add columns — a runaway that blew up to ~150
+// panes. The exclusive lockfile lets only ONE run proceed; a concurrent invocation
+// returns immediately. A lock older than the stale window is assumed crashed and
+// stolen, so a dead run can never wedge the layout permanently.
+function acquireFixLayoutLock() {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(FIX_LAYOUT_LOCK, 'wx');
+      try { fs.writeSync(fd, `${process.pid} ${Date.now()}`); } catch {}
+      return fd;
+    } catch (e) {
+      if (!e || e.code !== 'EEXIST') return null; // fail safe: do not run
+      let st; try { st = fs.statSync(FIX_LAYOUT_LOCK); } catch { return null; }
+      if (Date.now() - st.mtimeMs <= FIX_LAYOUT_LOCK_STALE_MS) return null; // live owner
+      try { fs.unlinkSync(FIX_LAYOUT_LOCK); } catch {} // steal a crashed lock, then retry
+    }
+  }
+  return null;
+}
+function releaseFixLayoutLock(fd) {
+  if (fd == null) return;
+  try { fs.closeSync(fd); } catch {}
+  try { fs.unlinkSync(FIX_LAYOUT_LOCK); } catch {}
+}
+
 function fixLayout() {
-  // Converge every nmux-linux window back to the fixed canonical layout
-  // (issue #21). First pin the window size (only ever grows, never shrinks) so
-  // a monitor swap cannot reflow main; then re-pin the fixed core pane widths
-  // and route any spare width into the sub column. Automatic resize never kills
-  // core panes.
   if (process.env.NMUX_LINUX_HOOK_SESSION && process.env.NMUX_LINUX_HOOK_SESSION !== SESSION) return;
   if (!sessionExists(SESSION)) return;
+  const lock = acquireFixLayoutLock();
+  if (lock == null) return; // another fix-layout owns the layout right now
+  try { fixLayoutLocked(); } finally { releaseFixLayoutLock(lock); }
+}
+
+// Converge every nmux-linux window to the fixed core + N fixed-width columns
+// (issue #21). Always runs under the single-flight lock held by fixLayout().
+function fixLayoutLocked() {
   pinWindowSizes(SESSION);
   const cfg = loadConfig() || initConfig();
   const out = tmux(['list-panes', '-s', '-t', SESSION, '-F',
@@ -1246,18 +1498,83 @@ function fixLayout() {
     });
     byWin.get(wid).panes.push({ pid, title, ppid, isSidebar, width, paneCwd, paneCmd });
   }
+  const proc = readProcIndex();
   for (const [, info] of byWin) {
     rebuildMissingMain(cfg, info);
-    ensureTaskOverlay(cfg, info);
-    ensureSubPane(cfg, info);
+    ensureTaskOverlay(cfg, info, proc);
+    ensureSubColumns(cfg, info);
+    reapOrphanPanes(cfg, info);
     convergeResponsiveWindowLayout(cfg, info);
   }
   if (hudSuppressionActive()) killOmxHudPanes();
 }
 
-function paneRunsTaskOverlay(rootPid) {
+// Aggressive layout reset — invoked ONLY by the manual 재조정 button / `refit`
+// command, never by the automatic resize hooks. Forces every window down to
+// exactly the four core panes (sidebar / main / status / bash) + N canonical sub
+// columns, KILLING any extra or stray column even when it runs an agent (a
+// 13h-old GJC/bun pane wedged as a sliver, a leaked duplicate, etc.). The
+// automatic fix-layout stays conservative and never kills running panes — only
+// this explicit user action is destructive. Runs under the fix-layout
+// single-flight lock, then converges sizes via fixLayoutLocked().
+function refitHard() {
+  if (!sessionExists(SESSION)) return;
+  const lock = acquireFixLayoutLock();
+  if (lock == null) return;
+  try {
+    const cfg = loadConfig() || initConfig();
+    const proc = readProcIndex();
+    const out = tmux(['list-panes', '-s', '-t', SESSION, '-F',
+      '#{window_id}\t#{window_index}\t#{pane_id}\t#{pane_title}\t#{pane_pid}\t#{pane_width}\t#{window_width}\t#{@nmuxlinux_project}'],
+      { allowFail: true });
+    const byWin = new Map();
+    for (const line of out.split('\n')) {
+      if (!line) continue;
+      const [wid, widx, pid, title, ppid, widthStr, winWStr, proj] = line.split('\t');
+      const isSidebar = title === 'nmux-linux-sidebar' || isSidebarPid(ppid);
+      if (!byWin.has(wid)) byWin.set(wid, { idx: widx, proj, winW: parseInt(winWStr, 10) || 0, panes: [] });
+      byWin.get(wid).panes.push({ pid, title, ppid, isSidebar, width: parseInt(widthStr, 10) || 0 });
+    }
+    for (const [, info] of byWin) {
+      // A webview owns its slot exclusively — never reap inside such a window.
+      if (info.panes.some(p => paneRoleOf(p.title) === 'webview')) continue;
+      const sidebar = info.panes.find(p => p.isSidebar);
+      const main = pickMainPane(info.panes);
+      // Status is protected by title OR by actually running the overlay daemon,
+      // so a status pane whose title was momentarily clobbered is never killed.
+      const status = info.panes.find(p => paneRoleOf(p.title) === 'status')
+        || info.panes.find(p => paneRunsTaskOverlay(p.ppid, proc));
+      const bash = info.panes.find(p => paneRoleOf(p.title) === 'bash');
+      const coreIds = new Set([sidebar, main, status, bash].filter(Boolean).map(p => p.pid));
+      // Everything that is not one of the four core panes is a candidate column
+      // (proper subs + strays). Keep exactly `want` of them — preferring real
+      // 'sub'-role panes, then the widest — and kill the rest, agent or not.
+      const want = subColumnCount(info.winW);
+      const extras = info.panes.filter(p => !coreIds.has(p.pid));
+      extras.sort((a, b) => {
+        const ar = paneRoleOf(a.title) === 'sub' ? 1 : 0;
+        const br = paneRoleOf(b.title) === 'sub' ? 1 : 0;
+        if (ar !== br) return br - ar;
+        return (b.width || 0) - (a.width || 0);
+      });
+      for (const victim of extras.slice(want)) {
+        tmux(['kill-pane', '-t', victim.pid], { allowFail: true });
+      }
+      // Retitle survivors that weren't already 'sub' so role routing + the next
+      // converge treat them as canonical columns.
+      const subTitle = paneTitleFor(info.proj, 'sub');
+      for (const keep of extras.slice(0, want)) {
+        if (paneRoleOf(keep.title) !== 'sub') {
+          tmux(['select-pane', '-t', keep.pid, '-T', subTitle], { allowFail: true });
+        }
+      }
+    }
+    fixLayoutLocked(); // converge sizes/positions under the same lock
+  } finally { releaseFixLayoutLock(lock); }
+}
+
+function paneRunsTaskOverlay(rootPid, proc = readProcIndex()) {
   if (!rootPid) return false;
-  const proc = readProcIndex();
   const stack = [String(rootPid)];
   const seen = new Set();
   while (stack.length) {
@@ -1271,25 +1588,37 @@ function paneRunsTaskOverlay(rootPid) {
   return false;
 }
 
-function ensureTaskOverlay(cfg, info) {
+function ensureTaskOverlay(cfg, info, proc = readProcIndex()) {
   if (!info || !info.panes.length || !info.proj) return;
   // A webview pane intentionally owns the status slot until the user runs
   // refresh-overlays/resize-cols, so don't overwrite it from fix-layout.
   if (info.panes.some(p => paneRoleOf(p.title) === 'webview')) return;
-  const statuses = info.panes.filter(p => paneRoleOf(p.title) === 'status');
+  const title = paneTitleFor(info.proj, 'status');
+  // A pane IS the status pane if it is titled `-status` OR it is actually
+  // running the task-overlay daemon. Matching on the process too catches an
+  // overlay pane that a concurrent build/resize just split but has not titled
+  // yet (or whose title was clobbered): we retitle that pane below instead of
+  // splitting a duplicate — this is what fixes the "extra status pane" bug.
+  const statuses = info.panes.filter(p =>
+    paneRoleOf(p.title) === 'status' || paneRunsTaskOverlay(p.ppid, proc));
   const status = statuses[0];
   for (const extra of statuses.slice(1)) {
     tmux(['kill-pane', '-t', extra.pid], { allowFail: true });
+    info.panes = info.panes.filter(x => x.pid !== extra.pid);
   }
   const project = (cfg.projects || []).find(p => p.name === info.proj);
   const cwd = (project && project.cwd) || info.paneCwd || HOME;
   if (status) {
-    if (!paneRunsTaskOverlay(status.ppid)) {
+    // Re-title a survivor that was recognized only by its process, so the next
+    // pass (and role-based routing) sees it as the status pane.
+    if (paneRoleOf(status.title) !== 'status') {
+      tmux(['select-pane', '-t', status.pid, '-T', title], { allowFail: true });
+      status.title = title;
+    }
+    if (!paneRunsTaskOverlay(status.ppid, proc)) {
       tmux(['respawn-pane', '-k', '-t', status.pid, '-c', cwd,
-        `bash -lc ${shEsc(`exec ${NODE_BIN} ${NMUX_BIN} task-overlay --cwd ${shQuote(cwd)}`)}`],
-        { allowFail: true });
-      tmux(['select-pane', '-t', status.pid, '-T', paneTitleFor(info.proj, 'status')],
-        { allowFail: true });
+        taskOverlayPaneCmd(cwd, title)], { allowFail: true });
+      tmux(['select-pane', '-t', status.pid, '-T', title], { allowFail: true });
     }
     return;
   }
@@ -1303,12 +1632,13 @@ function ensureTaskOverlay(cfg, info) {
   });
   const newPaneId = tmux(['split-window', '-t', main.pid, '-h', '-l', String(plan.rightWidth || 1), '-c', cwd,
     '-P', '-F', '#{pane_id}',
-    `bash -lc ${shEsc(`exec ${NODE_BIN} ${NMUX_BIN} task-overlay --cwd ${shQuote(cwd)}`)}`],
+    taskOverlayPaneCmd(cwd, title)],
     { allowFail: true }).trim();
   if (newPaneId) {
-    tmux(['select-pane', '-t', newPaneId, '-T', paneTitleFor(info.proj, 'status')],
-      { allowFail: true });
+    tmux(['select-pane', '-t', newPaneId, '-T', title], { allowFail: true });
     tmux(['select-pane', '-t', main.pid], { allowFail: true });
+    info.panes.push({ pid: newPaneId, title, ppid: '', isSidebar: false,
+      width: plan.rightWidth || 1, paneCwd: cwd, paneCmd: 'node' });
   }
 }
 
@@ -1337,55 +1667,53 @@ function rightmostPaneId(winTarget) {
   return best ? best.pid : null;
 }
 
-function ensureSubPane(cfg, info) {
+// Maintain exactly N fixed-width optional columns at the far-right edge, where N
+// is how many whole columns the (already pinned) window width affords. The columns
+// are interchangeable full-height scratch shells: too few → split new ones off the
+// rightmost edge; too many → kill from the rightmost inward. Splitting/killing at
+// the far right never touches the four core panes, so their text never reflows. A
+// webview owns the slot exclusively; a core-only (non-wide) window collapses to
+// zero columns.
+function ensureSubColumns(cfg, info) {
   if (!info || !info.panes.length || !info.proj) return;
   if (info.panes.some(p => paneRoleOf(p.title) === 'webview')) return;
-  const plan = computeResponsiveLayout(info.winW, info.winH, cfg.sidebarWidth || SIDEBAR_WIDTH, {
-    hasRight: true,
-    hasSub: info.panes.some(p => paneRoleOf(p.title) === 'sub'),
-    wantSub: true,
-  });
-  // All sub panes currently in the window (normally 0 or 1, but a racing
-  // resize hook can briefly leave duplicates — handle them defensively).
-  const subs = info.panes.filter(p => paneRoleOf(p.title) === 'sub');
-  const killSub = (p) => {
-    tmux(['kill-pane', '-t', p.pid], { allowFail: true });
-    info.panes = info.panes.filter(x => x.pid !== p.pid);
-  };
-
-  if (!plan.canFullSub || plan.subWidth <= 0) {
-    // Not ultrawide (e.g. a normal 16:9 monitor): there must be NO sub
-    // pane. Remove every previously-created one so switching from an
-    // ultrawide client back to 16:9 collapses to the 3-column layout.
-    for (const p of subs) killSub(p);
-    return;
-  }
-  const main = info.panes.find(p => paneRoleOf(p.title) === 'main')
-    || info.panes.find(p => !p.isSidebar && !isReservedPaneTitle(p.title));
-  if (!main) return;
   const winTarget = `${cfg.session}:${info.idx}`;
+  const want = subColumnCount(info.winW);
+  let subs = info.panes.filter(p => paneRoleOf(p.title) === 'sub');
 
-  // Ultrawide: keep EXACTLY one sub pane, a full-height column at the FAR
-  // RIGHT (not wedged between main and the status column). If a single sub
-  // already sits at the rightmost edge we are done; otherwise drop every
-  // existing sub and recreate one in the right place (one-shot).
-  if (subs.length === 1 && subs[0].pid === rightmostPaneId(winTarget)) return;
-  for (const p of subs) killSub(p);
+  // Too many columns (window shrank / monitor got narrower): kill from the far
+  // right inward so the surviving columns stay contiguous next to the core.
+  let guard = 0;
+  while (subs.length > want && guard++ < 64) {
+    const rid = rightmostPaneId(winTarget);
+    const victim = subs.find(s => s.pid === rid) || subs[subs.length - 1];
+    if (!victim) break;
+    tmux(['kill-pane', '-t', victim.pid], { allowFail: true });
+    info.panes = info.panes.filter(x => x.pid !== victim.pid);
+    subs = info.panes.filter(p => paneRoleOf(p.title) === 'sub');
+  }
+  if (subs.length >= want) return;
 
+  // Too few (window grew): split fixed-width columns off the rightmost edge, one
+  // at a time, until we reach N. `-f` makes each a full-height column regardless
+  // of the status/bash column being split horizontally.
+  const main = pickMainPane(info.panes);
+  if (!main) return;
   const project = (cfg.projects || []).find(p => p.name === info.proj);
   const cwd = (project && project.cwd) || info.paneCwd || HOME;
   const shell = process.env.SHELL || '/bin/bash';
-  // Split off the current rightmost pane with -f (full window height) so
-  // the new pane spans the whole height at the far-right edge regardless
-  // of the right column being vertically split into status + bash.
-  const rightmost = rightmostPaneId(winTarget) || main.pid;
-  const newPaneId = tmux(['split-window', '-t', rightmost, '-h', '-f', '-l', String(plan.subWidth),
-    '-c', cwd, '-P', '-F', '#{pane_id}', shell], { allowFail: true }).trim();
-  if (!newPaneId) return;
   const title = paneTitleFor(info.proj, 'sub');
-  tmux(['select-pane', '-t', newPaneId, '-T', title], { allowFail: true });
+  let guard2 = 0;
+  while (subs.length < want && guard2++ < 64) {
+    const rightmost = rightmostPaneId(winTarget) || main.pid;
+    const id = tmux(['split-window', '-t', rightmost, '-h', '-f', '-l', String(SUB_COL_WIDTH),
+      '-c', cwd, '-P', '-F', '#{pane_id}', shell], { allowFail: true }).trim();
+    if (!id) break;
+    tmux(['select-pane', '-t', id, '-T', title], { allowFail: true });
+    info.panes.push({ pid: id, title, ppid: '', isSidebar: false, width: SUB_COL_WIDTH, paneCwd: cwd, paneCmd: shell });
+    subs = info.panes.filter(p => paneRoleOf(p.title) === 'sub');
+  }
   tmux(['select-pane', '-t', main.pid], { allowFail: true });
-  info.panes.push({ pid: newPaneId, title, ppid: '', isSidebar: false, width: plan.subWidth, paneCwd: cwd, paneCmd: shell });
 }
 
 // If a window has a sidebar but no "main" project pane, the layout looks
@@ -1457,7 +1785,7 @@ function refreshOverlays() {
     const project = (cfg.projects || []).find(p => p.name === proj);
     const cwd = (project && project.cwd) || paneCwd || HOME;
     tmux(['respawn-pane', '-k', '-t', pid, '-c', cwd,
-      `bash -lc ${shEsc(`exec ${NODE_BIN} ${NMUX_BIN} task-overlay --cwd ${shQuote(cwd)}`)}`], { allowFail: true });
+      taskOverlayPaneCmd(cwd, paneTitleFor(proj || '', 'status'))], { allowFail: true });
     tmux(['select-pane', '-t', pid, '-T', paneTitleFor(proj || '', 'status')], { allowFail: true });
     topCount++;
   }
@@ -1539,7 +1867,7 @@ function resizeCols() {
     // main and sub (on wide) or at the far right (on 16:9). Width
     // approximated; we re-resize at the end.
     tmux(['split-window', '-t', main.pid, '-h', '-l', String(rightW), '-c', cwd,
-      `bash -lc ${shEsc(`exec ${NODE_BIN} ${NMUX_BIN} task-overlay --cwd ${shQuote(cwd)}`)}`],
+      taskOverlayPaneCmd(cwd, paneTitleFor(projName, 'status'))],
       { allowFail: true });
     tmux(['select-pane', '-t', target, '-T', paneTitleFor(projName, 'status')],
       { allowFail: true });
@@ -1789,6 +2117,14 @@ function clickHandler(rowStr, colStr, paneId) {
         break;
       case 'add':
         promptCommand(paneId);
+        break;
+      case 'refit':
+        refitHard();
+        logClick('refit hard-reset');
+        break;
+      case 'detach':
+        detachClient();
+        logClick('detach-client');
         break;
       case 'kill':
         confirmKill();
@@ -2126,12 +2462,16 @@ function codexFirstLineCwd(filePath) {
   try {
     const fd = fs.openSync(filePath, 'r');
     try {
-      const buf = Buffer.alloc(8192);
+      const buf = Buffer.alloc(16384);
       const n = fs.readSync(fd, buf, 0, buf.length, 0);
       const head = buf.slice(0, n).toString('utf8');
       const nl = head.indexOf('\n');
-      const line = nl === -1 ? head : head.slice(0, nl);
-      const j = JSON.parse(line);
+      const first = nl === -1 ? head : head.slice(0, nl);
+      const m = /"cwd":"((?:[^"\\]|\\.)*)"/.exec(first);
+      if (m) {
+        try { return JSON.parse('"' + m[1] + '"'); } catch { return m[1]; }
+      }
+      const j = JSON.parse(first);
       return j?.payload?.cwd || null;
     } finally { fs.closeSync(fd); }
   } catch { return null; }
@@ -2194,6 +2534,33 @@ function parseCodexPlan(filePath, stat) {
   return entry;
 }
 
+function normalizeCodexTaskSubject(text) {
+  return String(text || '').replace(/\s+/g, ' ').trim();
+}
+
+function parseCodexUserMessages(filePath, stat) {
+  let text;
+  try { text = fs.readFileSync(filePath, 'utf8'); } catch { return []; }
+  const tasks = [];
+  let order = 0;
+  for (const line of text.split('\n')) {
+    if (!line.includes('"role":"user"') || !line.includes('"content"')) continue;
+    let rec;
+    try { rec = JSON.parse(line); } catch { continue; }
+    const content = rec?.payload?.content;
+    if (!Array.isArray(content)) continue;
+    const parts = [];
+    for (const item of content) {
+      const value = item && (item.text || item.type === 'input_text' && item.text);
+      if (typeof value === 'string') parts.push(value);
+    }
+    const subject = normalizeCodexTaskSubject(parts.join(' '));
+    if (!subject || subject.startsWith('<environment_context>')) continue;
+    tasks.push({ status: 'message', subject, order: order++ });
+  }
+  return tasks;
+}
+
 function readCodexSource(cwd, excl) {
   if (!cwd) return null;
   const now = Date.now();
@@ -2215,13 +2582,14 @@ function readCodexSource(cwd, excl) {
   filtered.sort((a, b) => b.mtime - a.mtime);
   const pick = filtered[0];
   const parsed = parseCodexPlan(pick.path, pick.stat);
-  if (!parsed || !parsed.plan || !parsed.plan.length) return null;
+  let tasks = parsed && parsed.plan && parsed.plan.length ? parsed.plan : parseCodexUserMessages(pick.path, pick.stat);
+  if (!tasks.length) return null;
   const sid = path.basename(pick.path).replace(/^rollout-/, '').replace(/\.jsonl$/, '');
   // sid looks like "2026-05-23T11-27-40-<uuid>"; show the date stamp.
   const label = sid.slice(0, 19).replace(/-/g, (c, i) => i < 10 ? '-' : (i === 13 || i === 16 ? ':' : '-'));
   return {
     source: `codex · ${label}`,
-    tasks: parsed.plan,
+    tasks,
     mtime: pick.mtime,
   };
 }
@@ -2501,35 +2869,59 @@ function walkSubPaneTree(rootPid, out) {
   }
 }
 
-// Probe every source and pick the freshest non-empty one. mtime
-// alone is the tiebreaker — whatever agent has been writing most
-// recently wins the pane. excl carries the sub-pane sessions to
-// exclude so sub-pane activity never bleeds into the status overlay.
-function pickActiveTaskSource(cwd, excl) {
-  // gjc is the primary agent: when its transcript exists, surface the
-  // user's own command history (with click-to-jump). It takes priority
-  // over the task-list sources from other agents.
-  const gjc = readGjcSource(cwd, excl);
+// Probe every source and pick the freshest non-empty one. mtime alone is the
+// tiebreaker — whatever relevant agent has been writing most recently wins the
+// pane. excl carries the sub-pane sessions to exclude so sub-pane activity never
+// bleeds into the status overlay. activeAgent is the currently running main-pane
+// agent, when detectable; it prevents stale historical transcripts from another
+// agent from masking the live TUI.
+function taskSourceAgent(src) {
+  const label = String((src && src.source) || '').toLowerCase();
+  if (label.startsWith('gjc')) return 'gjc';
+  if (label.startsWith('codex')) return 'codex';
+  if (label.startsWith('claude')) return 'claude';
+  if (label.startsWith('opencode')) return 'opencode';
+  if (label.startsWith('omx')) return 'omx';
+  return '';
+}
+
+function chooseTaskSource(activeAgent, gjc, probes) {
+  const agent = String(activeAgent || '').toLowerCase();
+  const candidates = (probes || []).filter(s => s && s.tasks && s.tasks.length);
+  if (agent && agent !== 'gjc') {
+    const owned = candidates.filter(s => taskSourceAgent(s) === agent);
+    if (owned.length) return owned.sort((a, b) => b.mtime - a.mtime)[0];
+    return candidates.sort((a, b) => b.mtime - a.mtime)[0] || null;
+  }
   if (gjc && gjc.tasks && gjc.tasks.length) return gjc;
+  if (!candidates.length) return null;
+  return candidates.sort((a, b) => b.mtime - a.mtime)[0];
+}
+
+function pickActiveTaskSource(cwd, excl, activeAgent = '') {
+  const gjc = readGjcSource(cwd, excl);
   const probes = [
     readClaudeSource(cwd, excl),
     readCodexSource(cwd, excl),
     readOpencodeSource(cwd, excl),
     readOmxSource(cwd, excl),
     readTodoSource(cwd),
-  ].filter(s => s && s.tasks && s.tasks.length);
-  if (!probes.length) return null;
-  probes.sort((a, b) => b.mtime - a.mtime);
-  return probes[0];
+  ];
+  return chooseTaskSource(activeAgent, gjc, probes);
 }
 
 function paintAltScreen(body) {
-  // Synced update + cursor home + clear-from-cursor-down (wipes
-  // the previous frame), then write the body. We deliberately do
-  // NOT emit a trailing newline after the body — when body line
-  // count equals pane height the trailing \n triggers a scroll
-  // that pushes the top row off-screen.
-  return '\x1b[?2026h\x1b[H\x1b[J' + body + '\x1b[?2026l';
+  // Synced update + clear, then cursor-address every row rather than writing the
+  // body as one newline-joined blob. A '\n'-separated write scrolls the
+  // alt-screen the instant the body's line count exceeds the real pane height
+  // (a stale process.stdout.rows right after a resize/click is enough), pushing
+  // the top row off-screen and leaving it stuck there. Absolute positioning
+  // (\x1b[row;1H) never scrolls — a row past the bottom just clamps. \x1b[J
+  // after home wipes the previous frame.
+  let out = '\x1b[?2026h\x1b[H\x1b[J';
+  const rows = body.split('\n');
+  for (let i = 0; i < rows.length; i++) out += `\x1b[${i + 1};1H` + rows[i];
+  return out + '\x1b[?2026l';
 }
 
 // Per-pane event queue. tmux bindings on the right-top pane append
@@ -2706,7 +3098,8 @@ function statusKoreanLabel(status) {
   const s = String(status || 'idle').trim() || 'idle';
   const labels = {
     idle: '대기(idle)',
-    running: '실행 중(running)',
+    pending: '작업 대기(pending)',
+    running: '개발 중(running)',
     done: '완료(done)',
     failed: '실패(failed)',
     'need-input': '입력 필요(need-input)',
@@ -2717,6 +3110,7 @@ function statusKoreanLabel(status) {
 function statusColor(status) {
   const s = String(status || 'idle').trim();
   if (s === 'running') return '\x1b[33m';
+  if (s === 'pending') return '\x1b[36m';
   if (s === 'done') return '\x1b[32m';
   if (s === 'failed') return '\x1b[31m';
   if (s === 'need-input') return '\x1b[35m';
@@ -2728,12 +3122,10 @@ function agentNameFromCmdline(cmdline) {
   if (!c) return '';
   const parts = c.split(/\s+/);
   if (!parts.length) return '';
-  const arg0 = (parts[0] || '').split('/').pop();
-  if (typeof AGENT_BINS !== 'undefined' && AGENT_BINS.has(arg0)) return arg0;
-  if (arg0 === 'node' && parts.length >= 2) {
-    const sub = (parts[1] || '').split('/').pop();
-    if (typeof AGENT_BINS !== 'undefined' && AGENT_BINS.has(sub)) return sub;
-  }
+  const arg0 = canonicalAgentBin(parts[0]);
+  if (arg0) return arg0;
+  const wrapped = jsRuntimeWrappedAgent(parts);
+  if (wrapped) return wrapped;
   return '';
 }
 
@@ -2778,12 +3170,10 @@ function taskOverlayStatusContext(paneId, cwd) {
   const [cmd, mainCwd, rootPid] = minfo.stdout.trimEnd().split('\t');
   ctx.mainCommand = cmd || '';
   ctx.mainCwd = mainCwd || ctx.mainCwd;
-  // Full process-tree agent detection is useful but expensive when every
-  // status pane performs it. Keep the overlay cheap by default; operators
-  // can enable the deeper lookup temporarily for debugging.
-  if (process.env.NMUX_TASK_OVERLAY_DETECT_AGENT === '1') {
-    ctx.agent = detectAgentNameInPane(rootPid);
-  }
+  // Resolve the active main-pane agent by default. It is the routing signal for
+  // task-source selection: stale per-project transcripts from a previous agent
+  // must not mask the TUI currently running in the main pane.
+  ctx.agent = detectAgentNameInPane(rootPid);
   return ctx;
 }
 
@@ -2882,12 +3272,12 @@ function taskOverlayDaemon(cwd) {
     // set. This is the guarantee that whatever the user runs in the
     // sub pane stays out of the status overlay.
     const now = Date.now();
-    if (!sourceCache.excl || now - sourceCache.at >= SOURCE_SCAN_MS) {
-      const excl = collectSubPaneSessions(paneId);
-      sourceCache = { at: now, excl, picked: pickActiveTaskSource(cwd, excl) };
-    }
     if (!ctxCache.ctx || now - ctxCache.at >= CONTEXT_SCAN_MS) {
       ctxCache = { at: now, ctx: taskOverlayStatusContext(paneId, cwd) };
+    }
+    if (!sourceCache.excl || now - sourceCache.at >= SOURCE_SCAN_MS) {
+      const excl = collectSubPaneSessions(paneId);
+      sourceCache = { at: now, excl, picked: pickActiveTaskSource(cwd, excl, ctxCache.ctx?.agent || '') };
     }
     const picked = sourceCache.picked;
     const tasks = picked ? picked.tasks : [];
@@ -3154,19 +3544,35 @@ function gitOverlayDaemon(cwd) {
 
 const AGENT_BINS = new Set(['gjc', 'claude', 'codex', 'omx', 'gemini', 'aider', 'continue', 'cursor']);
 
+function canonicalAgentBin(bin) {
+  const name = String(bin || '').split('/').pop();
+  if (!name) return '';
+  // Local GJC hotfix/wrapper binaries keep the same TUI/process semantics but
+  // expose a more specific basename in tmux/procfs (e.g. gjc.real-contextguard).
+  if (name === 'gjc' || name.startsWith('gjc.')) return 'gjc';
+  return AGENT_BINS.has(name) ? name : '';
+}
+
+function jsRuntimeWrappedAgent(parts) {
+  const runtime = (parts[0] || '').split('/').pop();
+  if ((runtime === 'node' || runtime === 'bun') && parts.length >= 2) {
+    const sub = canonicalAgentBin(parts[1]);
+    if (sub) return sub;
+  }
+  return '';
+}
+
+
 
 function looksLikeAgent(cmdline) {
   const c = String(cmdline || '').replace(/\0/g, ' ').trim();
   if (!c) return false;
   const parts = c.split(/\s+/);
   if (!parts.length) return false;
-  const arg0 = (parts[0] || '').split('/').pop();
-  if (AGENT_BINS.has(arg0)) return true;
-  // Node wrappers: `node /path/to/<agent>`
-  if (arg0 === 'node' && parts.length >= 2) {
-    const sub = (parts[1] || '').split('/').pop();
-    if (AGENT_BINS.has(sub)) return true;
-  }
+  const arg0 = canonicalAgentBin(parts[0]);
+  if (arg0) return true;
+  const wrapped = jsRuntimeWrappedAgent(parts);
+  if (wrapped) return true;
   return false;
 }
 
@@ -3185,6 +3591,46 @@ function findAgentPidsInPane(rootPid, proc) {
   return agents;
 }
 
+function isIgnoredAgentDescendant(cmdline) {
+  const c = normalizeCmdline(cmdline);
+  if (!c) return true;
+  const base = (c.split(/\s+/)[0] || '').split('/').pop();
+  if (canonicalAgentBin(base)) return true;
+  if (base === 'bash' || base === 'sh' || base === 'zsh' || base === 'fish') return true;
+  if (/gjc-python-runner\/runner-/.test(c)) return true;
+  if (/\bnmux-linux(?:-sidebar)?\b|task-overlay --cwd/.test(c)) return true;
+  if (/chrome(?:_crashpad_handler)?\b|chrome-linux64\/chrome\b|puppeteer_dev_chrome_profile/.test(c)) return true;
+  if (/codegraph|lsp-daemon|npm-shim\.js serve --mcp/.test(c)) return true;
+  if (/qemu-system-|Android\/Sdk\/emulator|\bnetsimd\b|\badb\b.*fork-server/.test(c)) return true;
+  if (/scenario-report monitor armed|error-report-server\/reports/.test(c)) return true;
+  return false;
+}
+
+function isLikelyAgentWorkload(cmdline) {
+  const c = normalizeCmdline(cmdline);
+  if (!c || isIgnoredAgentDescendant(c)) return false;
+  // Positive evidence only: commands that are themselves an active build,
+  // test, benchmark, container, or harness run. Generic interpreters/daemons
+  // (python/node/sleep/adb/emulator) are deliberately excluded because they
+  // frequently remain alive as idle monitors after the agent is prompt-ready.
+  return /\b(run_repeats\.py|harbor run|pier run|docker compose|docker-compose|cargo (?:test|build|check|run|clippy)|pytest|python -m pytest|bun test|npm test|node --test|gradlew?\b.*\b(?:test\w*|assemble\w*|compile\w*|connected\w*|install\w*)|uv run\b.*\b(?:pytest|run_repeats\.py))\b/.test(c);
+}
+
+function findWorkloadPidsUnderAgent(agentPid, proc) {
+  const out = [];
+  const stack = [...(proc.children.get(String(agentPid)) || [])];
+  const seen = new Set();
+  while (stack.length) {
+    const p = stack.pop();
+    if (!p || seen.has(p)) continue;
+    seen.add(p);
+    const cmd = proc.commands.get(String(p));
+    if (isLikelyAgentWorkload(cmd)) out.push(p);
+    for (const child of proc.children.get(String(p)) || []) stack.push(child);
+  }
+  return out;
+}
+
 function currentGjcScreenText(text) {
   const s = String(text || '');
   const marker = 'GJC forge';
@@ -3194,10 +3640,23 @@ function currentGjcScreenText(text) {
   return s.slice(lineStart >= 0 ? lineStart + 1 : idx);
 }
 
+function isGjcBusyText(text) {
+  const s = currentGjcScreenText(text);
+  // Only explicit active tool markers count as busy. GJC may leave old spinner
+  // action banners visible above an input prompt after work is already done.
+  if (/┌───\s*⏳\s*(?:Bash|Read|Edit|Write|Find|Search|Task|Subagent|Browser|LSP|Eval|Todo Write)\b/i.test(s)) return true;
+  if (/(^|\n)\s*⏳\s*(?:Bash|Read|Edit|Write|Find|Search|Task|Subagent|Browser|LSP|Eval|Todo Write)[:\s]/i.test(s)) return true;
+  if (/(^|\n)\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+Wait macrotask\b/i.test(s)) return true;
+  if (/(^|\n)\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+[^\n]{1,160}\s+⟦esc⟧/.test(s)) return true;
+  return false;
+}
+
+
 function isGjcPromptReadyText(text) {
   const s = currentGjcScreenText(text);
   if (!/>\s*Type your message\.\.\./.test(s)) return false;
-  const activeLine = /(^|\n)\s*(?:[⏳•] |[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+)/.test(s);
+  if (isGjcBusyText(s)) return false;
+  const activeLine = /(^|\n)\s*(?:⏳|•)\s+/.test(s);
   if (activeLine) return false;
   if (/\baction="await"\b|\btimeout_ms=|\bSubagent\b[\s\S]{0,300}\(no output\)/.test(s)) return false;
   return true;
@@ -3223,15 +3682,108 @@ function paneHasGjcAgent(rootPid, proc) {
   return false;
 }
 
+function paneHasAgent(rootPid, proc) {
+  return findAgentPidsInPane(rootPid, proc).length > 0;
+}
+
+function isAgentActiveScreenText(text) {
+  const s = String(text || '');
+  if (isGjcBusyText(s)) return true;
+  if (/(^|\n)\s*[◦•]\s+Working\s*\(/.test(s)) return true;
+  if (/(^|\n)\s*⏳\s+/.test(s)) return true;
+  return false;
+}
+
+function isAgentTerminalIdleScreenText(text) {
+  const s = String(text || '');
+  if (isGjcPromptReadyText(s)) return true;
+  if (/\b(?:Goal blocked|agent finished)\b/i.test(s)) return true;
+  return false;
+}
+
+function agentActiveScreenInWindow(info, proc) {
+  for (const pane of info.panes || []) {
+    if (!paneHasAgent(pane.ppid, proc)) continue;
+    if (isAgentActiveScreenText(capturePaneTail(pane.pid, 80))) return true;
+  }
+  return false;
+}
+
+function agentTerminalIdleScreenInWindow(info, proc) {
+  for (const pane of info.panes || []) {
+    if (!paneHasAgent(pane.ppid, proc)) continue;
+    if (isAgentTerminalIdleScreenText(capturePaneTail(pane.pid, 80))) return true;
+  }
+  return false;
+}
+
 function capturePaneTail(paneId, lines = 35) {
   if (!paneId) return '';
   return tmux(['capture-pane', '-p', '-t', paneId, '-S', `-${lines}`], { allowFail: true });
+}
+
+function latestGjcTranscriptBusy(cwd) {
+  const files = listGjcSessionFiles(cwd);
+  if (!files.length) return false;
+  const newest = files
+    .map(file => ({ file, st: safeStat(file) }))
+    .filter(x => x.st)
+    .sort((a, b) => b.st.mtimeMs - a.st.mtimeMs)[0];
+  if (!newest) return false;
+  let text;
+  try { text = fs.readFileSync(newest.file, 'utf8'); } catch { return false; }
+  const pending = new Set();
+  let lastRole = '';
+  let lastAssistantToolUse = false;
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    let o;
+    try { o = JSON.parse(line); } catch { continue; }
+    if (o.type !== 'message') continue;
+    const m = o.message || {};
+    const role = m.role || '';
+    lastRole = role;
+    lastAssistantToolUse = false;
+    if (role === 'assistant') {
+      const content = Array.isArray(m.content) ? m.content : [];
+      for (const part of content) {
+        if (part && part.type === 'toolCall' && part.id) {
+          pending.add(part.id);
+          lastAssistantToolUse = true;
+        }
+      }
+      if (m.stopReason === 'toolUse') lastAssistantToolUse = true;
+    } else if (role === 'toolResult') {
+      if (m.toolCallId) pending.delete(m.toolCallId);
+    }
+  }
+  if (pending.size > 0) return true;
+  if (lastRole === 'user') return true;
+  if (lastRole === 'toolResult') return true;
+  if (lastAssistantToolUse) return true;
+  return false;
+}
+
+function gjcTranscriptBusyInWindow(info, proc) {
+  for (const pane of info.panes || []) {
+    if (!paneHasGjcAgent(pane.ppid, proc)) continue;
+    if (latestGjcTranscriptBusy(pane.cwd || '')) return true;
+  }
+  return false;
 }
 
 function gjcPromptReadyInWindow(info, proc) {
   for (const pane of info.panes || []) {
     if (!paneHasGjcAgent(pane.ppid, proc)) continue;
     if (isGjcPromptReadyText(capturePaneTail(pane.pid))) return true;
+  }
+  return false;
+}
+
+function gjcBusyInWindow(info, proc) {
+  for (const pane of info.panes || []) {
+    if (!paneHasGjcAgent(pane.ppid, proc)) continue;
+    if (isGjcBusyText(capturePaneTail(pane.pid, 80))) return true;
   }
   return false;
 }
@@ -3303,6 +3855,7 @@ function watchAgentsDaemon() {
   const prevQuietTicks = new Map();  // window_id -> consecutive idle ticks
   const prevCpu = new Map();         // pid -> cumulative ticks
   const prevPtyMtime = new Map();    // pane_tty -> last seen mtime (ms)
+  const prevTerminalIdle = new Map(); // window_id -> last prompt-ready/terminal-idle evidence time
   const TICK_MS = Math.max(2000, Number(process.env.NMUX_WATCHER_TICK_MS || 3000));
   const CPU_ACTIVE_THRESHOLD = 60;   // ~600ms CPU/sample — heavy tool
                                      // execution only. Tuned higher
@@ -3363,24 +3916,27 @@ function watchAgentsDaemon() {
     let out;
     try {
       out = tmux(['list-panes', '-s', '-t', SESSION, '-F',
-        '#{window_id}\t#{window_index}\t#{pane_id}\t#{pane_pid}\t#{pane_tty}\t#{pane_title}'],
+        '#{window_id}\t#{window_index}\t#{pane_id}\t#{pane_pid}\t#{pane_tty}\t#{pane_title}\t#{pane_current_path}'],
         { allowFail: true });
     } catch { return; }
     const proc = readProcIndex();
     const byWin = new Map();
     for (const line of out.split('\n')) {
       if (!line) continue;
-      const [wid, widx, paneId, ppid, ptty, title] = line.split('\t');
+      const [wid, widx, paneId, ppid, ptty, title, cwd] = line.split('\t');
       if (title === 'nmux-linux-sidebar') continue;
       if (!byWin.has(wid)) byWin.set(wid, { idx: widx, ppids: [], ptys: [], panes: [] });
       byWin.get(wid).ppids.push(ppid);
       byWin.get(wid).ptys.push(ptty);
-      byWin.get(wid).panes.push({ pid: paneId, ppid, ptty, title });
+      byWin.get(wid).panes.push({ pid: paneId, ppid, ptty, title, cwd });
 
     }
     // Forget windows that no longer exist.
     for (const wid of Array.from(prevQuietTicks.keys())) {
       if (!byWin.has(wid)) prevQuietTicks.delete(wid);
+    }
+    for (const wid of Array.from(prevTerminalIdle.keys())) {
+      if (!byWin.has(wid)) prevTerminalIdle.delete(wid);
     }
     // Forget PTY mtime baselines for vanished panes so stale entries
     // don't pile up across long-running sessions.
@@ -3421,12 +3977,38 @@ function watchAgentsDaemon() {
         continue;
       }
       const agents = info.ppids.flatMap(pid => findAgentPidsInPane(pid, proc));
+      const hasGjcAgent = agents.some(apid => agentNameFromCmdline(proc.commands.get(String(apid))) === 'gjc');
+      const source = tmux(['show-window-options', '-t', target, '-v', '@nmuxlinux_status_source'],
+        { allowFail: true }).trim();
+      if (source === 'munocode' && !hasFreshAuthoritativeStatus(target)) {
+        const project = tmux(['show-window-options', '-t', target, '-v', '@nmuxlinux_project'],
+          { allowFail: true }).trim();
+        const aggregate = aggregateMunocodeWorkState(project, now);
+        if (aggregate) {
+          setWindowStatus(target, aggregate.status, undefined, { allowFail: true });
+          tmux(['set-window-option', '-t', target, '@nmuxlinux_status_source_at', String(aggregate.at)], { allowFail: true });
+          prevQuietTicks.set(wid, 0);
+          continue;
+        }
+        clearAuthoritativeWindowSource(target, { allowFail: true });
+        setWindowStatus(target, 'idle', '', { allowFail: true });
+      }
+      if (hasFreshAuthoritativeStatus(target)) {
+        for (const apid of agents) prevCpu.set(apid, readCpuTicks(apid));
+        for (const ptty of info.ptys) {
+          if (!ptty || ptty === '-') continue;
+          try { prevPtyMtime.set(ptty, fs.statSync(ptty).mtimeMs); } catch {}
+        }
+        prevQuietTicks.set(wid, 0);
+        continue;
+      }
       let active = false;
       let maxCpuDelta = 0;
       const trigger = [];
-      // (a) CPU delta on any recognized coding-agent process. Real agent
-      // CPU wins over prompt-ready heuristics because several coding agents
-      // keep an input box or long-lived daemon visible while work is active.
+      let hasWorkload = false;
+      let cpuActive = false;
+      // CPU is only a fallback signal. It must not override visible terminal-idle
+      // states such as GJC prompt-ready, Codex goal-blocked, or agent-finished.
       for (const apid of agents) {
         const cur = readCpuTicks(apid);
         const prev = prevCpu.get(apid);
@@ -3435,12 +4017,47 @@ function watchAgentsDaemon() {
           const delta = cur - prev;
           maxCpuDelta = Math.max(maxCpuDelta, delta);
           if (delta >= CPU_ACTIVE_THRESHOLD) {
-            active = true;
+            cpuActive = true;
             trigger.push(`cpu ${apid}:${delta}`);
           }
         }
       }
+      let workloadCount = 0;
+      for (const apid of agents) {
+        const workloads = findWorkloadPidsUnderAgent(apid, proc);
+        if (workloads.length) {
+          hasWorkload = true;
+          workloadCount += workloads.length;
+        }
+      }
+      if (hasWorkload) {
+        active = true;
+        trigger.push(`workload:${workloadCount}`);
+      }
+      const visibleActive = agentActiveScreenInWindow(info, proc);
+      if (visibleActive) {
+        active = true;
+        trigger.push('screen:active');
+      }
       const maintenanceHandoff = gjcMaintenanceHandoffInWindow(info, proc);
+      const terminalIdle = agentTerminalIdleScreenInWindow(info, proc);
+      if (terminalIdle) prevTerminalIdle.set(wid, now);
+      const terminalIdleSticky = terminalIdle || (now - (prevTerminalIdle.get(wid) || 0) < 30000);
+      if (visibleActive || hasWorkload) prevTerminalIdle.delete(wid);
+      if (terminalIdleSticky && !visibleActive && !hasWorkload) {
+        for (const ptty of info.ptys) {
+          if (!ptty || ptty === '-') continue;
+          try { prevPtyMtime.set(ptty, fs.statSync(ptty).mtimeMs); } catch {}
+        }
+        prevQuietTicks.set(wid, QUIET_TICKS_TO_DONE);
+        const curStatus = tmux(['show-window-options', '-t', target, '-v', '@nmuxlinux_status'],
+          { allowFail: true }).trim();
+        if (curStatus === 'running') {
+          setWindowStatus(target, 'done', undefined, { allowFail: true });
+          wlog(`w=${info.idx} running→done gjc-prompt-ready screen-idle cpu=${maxCpuDelta}`);
+        }
+        continue;
+      }
       if (maintenanceHandoff) {
         for (const ptty of info.ptys) {
           if (!ptty || ptty === '-') continue;
@@ -3452,21 +4069,6 @@ function watchAgentsDaemon() {
         if (curStatus === 'running') {
           setWindowStatus(target, 'done', undefined, { allowFail: true });
           wlog(`w=${info.idx} running→done gjc-maintenance-handoff`);
-        }
-        continue;
-      }
-      const promptReady = gjcPromptReadyInWindow(info, proc);
-      if (promptReady && maxCpuDelta < PROMPT_READY_CPU_ACTIVE_THRESHOLD) {
-        for (const ptty of info.ptys) {
-          if (!ptty || ptty === '-') continue;
-          try { prevPtyMtime.set(ptty, fs.statSync(ptty).mtimeMs); } catch {}
-        }
-        prevQuietTicks.set(wid, QUIET_TICKS_TO_DONE);
-        const curStatus = tmux(['show-window-options', '-t', target, '-v', '@nmuxlinux_status'],
-          { allowFail: true }).trim();
-        if (curStatus === 'running') {
-          setWindowStatus(target, 'done', undefined, { allowFail: true });
-          wlog(`w=${info.idx} running→done gjc-prompt-ready cpu=${maxCpuDelta}`);
         }
         continue;
       }
@@ -3493,12 +4095,15 @@ function watchAgentsDaemon() {
             // chatter — token-usage poll, mcp heartbeat, status-bar
             // refresh — not user-visible agent work. Treat them as
             // idle so the sidebar doesn't flip-flop every few minutes.
-            if (gap < PTY_MAX_GAP_MS) {
+            if (gap < PTY_MAX_GAP_MS && !hasGjcAgent) {
               active = true;
               trigger.push(`pty ${ptty}:+${Math.round(gap)}ms`);
             }
           }
         }
+      }
+      if (!active && cpuActive && !hasGjcAgent) {
+        active = true;
       }
       const curStatus = tmux(['show-window-options', '-t', target, '-v', '@nmuxlinux_status'],
         { allowFail: true }).trim();
@@ -3633,22 +4238,25 @@ function findWindowForProject(session, project) {
   return null;
 }
 
-function notify({ project, status, message = '', session = SESSION }) {
+function notify({ project, status, message = '', session = SESSION, source = '', instance = '', publishedAt = '' }) {
   if (!project) throw new Error('--project required');
   status = String(status || 'done');
+  source = String(source || '');
   let target = null;
   if (sessionExists(session)) {
     target = findWindowForProject(session, project);
     if (target) {
-      setWindowStatus(target, status, message);
+      if (source === 'munocode') {
+        setMunocodeWindowStatus(target, project, instance, status, message, publishedAt);
+      } else {
+        clearAuthoritativeWindowSource(target, { allowFail: true });
+        setWindowStatus(target, status, message);
+      }
     }
   }
-  // Log every notify so wrong-routing (e.g. PreToolUse from one Claude
-  // instance landing on the wrong project window) is debuggable after
-  // the fact. Uses the same rotating log writer as click events.
-  logClick(`notify project=${project} status=${status} target=${target || 'NO-MATCH'} caller_pane=${process.env.TMUX_PANE || '-'} caller_cwd=${process.env.PWD || '-'} msg=${(message || '').slice(0, 60)}`);
-  fireDesktop(project, status, message);
-  return { project, status, message, session };
+  logClick(`notify project=${project} status=${status} source=${source || '-'} instance=${instance || '-'} target=${target || 'NO-MATCH'} caller_pane=${process.env.TMUX_PANE || '-'} caller_cwd=${process.env.PWD || '-'} msg=${(message || '').slice(0, 60)}`);
+  if (source !== 'munocode') fireDesktop(project, status, message);
+  return { project, status, message, session, source };
 }
 
 function fireDesktop(project, status, message) {
@@ -3685,17 +4293,14 @@ function clearStatus(project) {
 
 function clearStatusTarget(target) {
   if (!target) return;
-  // Preserve "running" across a window-visit. The after-select-window
-  // hook fires clear-status on every visit, which is right for the
-  // "I saw the ✓ / ✕ / ?" terminal states — the user has acknowledged
-  // them, drop the indicator. But for "running" the spinner is the
-  // user's live signal that work is still in flight. Only fresh running
-  // statuses are preserved; old/unstamped ones are stale and were the
-  // source of permanent spinners and fast sidebar repainting.
+  // Fresh Munocode states are authoritative: they derive from live worker
+  // activity, real jobs, and queued work rather than [main/running] labels.
   const cur = tmux(['show-window-options', '-t', target, '-v', '@nmuxlinux_status'],
     { allowFail: true }).trim();
+  if (hasFreshAuthoritativeStatus(target)) return;
   if (cur === 'running' && runningStatusIsFresh(target) && targetHasAgentProcess(target)) return;
   setWindowStatus(target, 'idle', '', { allowFail: true });
+  clearAuthoritativeWindowSource(target, { allowFail: true });
 }
 
 function targetHasAgentProcess(target) {
@@ -4029,13 +4634,16 @@ function main() {
   if (cmd === 'close-current') { closeCurrent(); return; }
   if (cmd === 'relayout-current' || cmd === 'relayout') { relayoutCurrent(); return; }
   if (cmd === 'fix-layout') { fixLayout(); return; }
+  if (cmd === 'refit') { refitHard(); return; }
+  if (cmd === 'repin-core') { repinCoreCurrentWindow(); return; }
+  if (cmd === 'detach') { detachClient(); return; }
   if (cmd === 'clean-omx-hud') { console.log(`killed ${killOmxHudPanes()} omx HUD pane(s)`); return; }
   if (cmd === 'preview' || cmd === 'webview') { previewCommand(args); return; }
   if (cmd === 'disable-omx-hud') { disableOmxHud(); return; }
   if (cmd === 'enable-omx-hud') { enableOmxHud(); return; }
   if (cmd === 'save-state'){ captureAndSaveOpen(SESSION); console.log('state saved'); return; }
-  if (cmd === 'notify')    { const r = notify({ project: args.project, status: args.status, message: args.message, session: args.session }); console.log(`${r.project}: ${r.status}`); return; }
-  if (cmd === 'notify-current') { const r = notifyCurrent({ status: args.status, message: args.message, session: args.session, project: args.project }); console.log(`${r.project}: ${r.status}`); return; }
+  if (cmd === 'notify')    { const r = notify({ project: args.project, status: args.status, message: args.message, session: args.session, source: args.source, instance: args.instance, publishedAt: args['published-at'] }); console.log(`${r.project}: ${r.status}`); return; }
+  if (cmd === 'notify-current') { const r = notifyCurrent({ status: args.status, message: args.message, session: args.session, project: args.project, source: args.source, instance: args.instance, publishedAt: args['published-at'] }); console.log(`${r.project}: ${r.status}`); return; }
   if (cmd === 'clear-status') { clearStatus(args.project); return; }
   if (cmd === 'add')       { addProject(args._[1], args._[2]); return; }
   if (cmd === 'rm')        { rmProject(args._[1]); return; }
@@ -4057,15 +4665,33 @@ if (require.main === module) {
     renderTaskOverlaySummaryLines,
     renderNoTaskFallbackLines,
     sanitizeTitle,
+    taskOverlayPaneCmd,
     paneRoleOf,
+    pickMainPane,
+    orphanPanesToReap,
+    subColumnCount,
+    pinnedWindowWidth,
     clipToCells,
     gjcSlugFor,
     parseGjcUserMessages,
     listGjcSessionFiles,
     readGjcSource,
+    taskSourceAgent,
+    chooseTaskSource,
+    parseCodexUserMessages,
+    pickActiveTaskSource,
     agentNameFromCmdline,
     looksLikeAgent,
     isGjcPromptReadyText,
+    aggregateMunocodeWorkState,
+    munocodeLeaseFile,
+    setMunocodeWindowStatus,
+    isGjcBusyText,
+    isLikelyAgentWorkload,
+    isIgnoredAgentDescendant,
     currentGjcScreenText,
+    isAgentActiveScreenText,
+    isAgentTerminalIdleScreenText,
+    hasFreshAuthoritativeStatus,
   };
 }

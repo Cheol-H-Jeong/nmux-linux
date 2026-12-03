@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // nmux-linux-sidebar — live project list pane.
-// Sections: open windows (with × close button) → closed registered projects
-// (clickable to reopen) → "+ new project" → "⊗ kill nmux-linux".
-// Writes a clickmap consumed by `nmux-linux click <y> <x>`.
+// Sections: open windows → closed registered projects → discoverable projects
+// → keyboard hints. The nmux frame is mouse-locked; clickmaps are still written
+// for legacy/internal callers but live mouse events are disabled by session mouse=off.
 
 const { spawnSync } = require('child_process');
 const fs = require('fs');
@@ -65,16 +65,13 @@ const SPINNER = ['⠋','⠙','⠹','⠸','⠼','⠴','⠦','⠧','⠇','⠏'];
 let __frame = 0;
 
 // Single-glyph status badge, always 1 cell, sits left of the project
-// name. Mapping the user signed off on:
-//   running → animated spinner (alive)
-//   done    → ✓ (just finished, awaiting acknowledgement)
-//   idle    → blank (acknowledged / nothing happening)
-//   failed  → ✕   (kept so failures don't silently look like done)
-//   need-input → ? (kept so blocking prompts are visible)
+// name. Live development animates; queued Munocode follow-up work stays
+// visible without implying that execution is happening right now.
 function icon(s, frame = __frame) {
   if (s === 'done')        return '\x1b[1;32m✓\x1b[0m';
   if (s === 'failed')      return '\x1b[1;31m✕\x1b[0m';
   if (s === 'need-input')  return '\x1b[1;33m?\x1b[0m';
+  if (s === 'pending')     return '\x1b[1;33m•\x1b[0m';
   if (s === 'running')     return '\x1b[1;36m' + SPINNER[frame % SPINNER.length] + '\x1b[0m';
   return ' ';
 }
@@ -221,21 +218,20 @@ function parseRows(out) {
     : [];
 }
 
-const VALID_STATUSES = new Set(['idle', 'running', 'done', 'failed', 'need-input']);
+const VALID_STATUSES = new Set(['idle', 'pending', 'running', 'done', 'failed', 'need-input']);
 const RUNNING_STALE_MS = 45_000;
 
 function normalizeStatus(status, statusAt, now = Date.now()) {
   const s = String(status || 'idle').trim() || 'idle';
   if (!VALID_STATUSES.has(s)) return 'idle';
-  if (s !== 'running') return s;
+  if (s !== 'running' && s !== 'pending') return s;
 
   const at = Number(statusAt);
-  // Older sessions did not stamp running transitions. Treat unstamped
-  // "running" as stale so a leftover tmux option cannot keep every
-  // sidebar in the fast spinner repaint loop forever.
+  // Live and queued Munocode states are heartbeat-backed. If the publisher
+  // disappears, hide either signal instead of leaving a spinner/dot forever.
   if (!Number.isFinite(at) || at <= 0) return 'idle';
   if (now - at > RUNNING_STALE_MS) return 'idle';
-  return 'running';
+  return s;
 }
 
 function normalizeRows(rows, now = Date.now()) {
@@ -266,7 +262,11 @@ function buildSidebarFrame({ rows, registry, discover, width, height, frame = __
   const registryNames = new Set(registry.map(p => p.name));
   const discoverAll = discover
     .filter(p => !openNames.has(p.name) && !registryNames.has(p.name));
-  const fixedRows = 2 + rows.length + 1 + 2 + 6;
+  // 2 header + open rows + 1 spacer + 4 footer buttons (+ new / ⟲ refit /
+  // ⊂ close / ⊗ kill) + 6 hint lines. The footer count MUST match the number of
+  // action buttons rendered below, or the closed/discoverable budget overfills
+  // the pane and the list scrolls off the top.
+  const fixedRows = 2 + rows.length + 1 + 4 + 6;
   const sectionHeaders = (closed.length ? 2 : 0) + (discoverAll.length ? 2 : 0);
   const remaining = Math.max(4, h - fixedRows - sectionHeaders);
   const sectionBudget = Math.max(3, Math.floor(remaining / Math.max(1, (closed.length ? 1 : 0) + (discoverAll.length ? 1 : 0))));
@@ -319,7 +319,7 @@ function buildSidebarFrame({ rows, registry, discover, width, height, frame = __
 
   // -------- closed registered projects (reopen) --------
   if (closed.length) {
-    lines.push(pad('\x1b[2m closed (click to reopen)\x1b[0m', w - 1));
+    lines.push(pad('\x1b[2m closed (prefix C to open)\x1b[0m', w - 1));
     row++;
     const visibleClosed = closed.slice(0, closedLimit);
     for (const p of visibleClosed) {
@@ -337,7 +337,7 @@ function buildSidebarFrame({ rows, registry, discover, width, height, frame = __
 
   // -------- discoverable subfolders (not yet a project) --------
   if (discoverAll.length) {
-    lines.push(pad('\x1b[2m new (click to start)\x1b[0m', w - 1));
+    lines.push(pad('\x1b[2m new (prefix C to add)\x1b[0m', w - 1));
     row++;
     const visibleDiscover = discoverAll.slice(0, discoverLimit);
     for (const p of visibleDiscover) {
@@ -359,6 +359,19 @@ function buildSidebarFrame({ rows, registry, discover, width, height, frame = __
   map.push(`${row}\tadd\t-\t0`);
   row++;
 
+  // -------- ⟲ re-fit layout --------
+  // Snap every pane (core + sub columns) back to the canonical size for the
+  // current screen. Handled by nmux-linux `fix-layout`.
+  lines.push(pad('\x1b[1;33m ⟲ 재조정 (레이아웃 복구)\x1b[0m', w - 1));
+  map.push(`${row}\trefit\t-\t0`);
+  row++;
+
+  // -------- ⊂ close (detach) --------
+  // Detach the view; the session + all agents keep running in the background.
+  lines.push(pad('\x1b[1;36m ⊂ close (보기 종료)\x1b[0m', w - 1));
+  map.push(`${row}\tdetach\t-\t0`);
+  row++;
+
   // -------- ⊗ kill nmux-linux --------
   lines.push(pad('\x1b[1;31m ⊗ kill nmux-linux\x1b[0m', w - 1));
   map.push(`${row}\tkill\t-\t0`);
@@ -366,10 +379,9 @@ function buildSidebarFrame({ rows, registry, discover, width, height, frame = __
 
   // hints
   lines.push('');
-  lines.push('\x1b[2m' + pad(' click row=switch', lineW) + '\x1b[0m');
-  lines.push('\x1b[2m' + pad(' × close window', lineW) + '\x1b[0m');
-  lines.push('\x1b[2m' + pad(' M-1..9 keys', lineW) + '\x1b[0m');
-  lines.push('\x1b[2m' + pad(' prefix C: new', lineW) + '\x1b[0m');
+  lines.push('\x1b[2m' + pad(' core 고정 · sub 드래그조정', lineW) + '\x1b[0m');
+  lines.push('\x1b[2m' + pad(' M-1..9: switch', lineW) + '\x1b[0m');
+  lines.push('\x1b[2m' + pad(' prefix C: new/open', lineW) + '\x1b[0m');
   lines.push('\x1b[2m' + pad(' prefix X: close', lineW) + '\x1b[0m');
 
   const rendered = lines.map(line => pad(line, lineW) + '\x1b[K');
@@ -405,6 +417,7 @@ let __lastWidthChangeAt = 0;
 let __lastLines = null;
 let __lastClickmap = null;
 let __firstPaint = true;
+let __lastHeight = 0;
 let __rendering = false;
 let __renderAgain = false;
 
@@ -485,7 +498,15 @@ function diffFrame(newLines) {
   if (__firstPaint || !__lastLines || __lastLines.length !== newLines.length) {
     __firstPaint = false;
     __lastLines = newLines;
-    return SYNC_BEGIN + '\x1b[2J\x1b[H' + newLines.join('\n') + SYNC_END;
+    // Cursor-address every row instead of newline-joining. A '\n'-separated
+    // write scrolls the alt-screen the moment the line count exceeds the real
+    // pane height (e.g. a stale process.stdout.rows right after a resize/click),
+    // and the incremental path can't undo that scroll — this is the "list
+    // sticks to the top" bug. Absolute positioning (\x1b[row;1H) never scrolls:
+    // a row past the bottom just clamps. \x1b[2J wipes any previous frame.
+    let out = '\x1b[2J';
+    for (let i = 0; i < newLines.length; i++) out += `\x1b[${i + 1};1H` + newLines[i];
+    return SYNC_BEGIN + out + SYNC_END;
   }
   let out = '';
   for (let i = 0; i < newLines.length; i++) {
@@ -507,6 +528,12 @@ function render({ forceScan = false } = {}) {
     selfCorrectWidth(now);
     const w = termWidth();
     const h = termHeight();
+    // A transient pane-height shrink (window switch, layout converge, attach)
+    // can push the fixed content past the pane and scroll the alt-screen; the
+    // incremental diff can't undo a scroll once it happens. Force a full
+    // clear+repaint whenever the height changes so a restored height wipes any
+    // leftover scroll, and (below) never emit more lines than the pane is tall.
+    if (h !== __lastHeight) { __lastHeight = h; __firstPaint = true; }
 
     const fmt = '#{window_index}\t#{window_name}\t#{window_active}\t#{@nmuxlinux_status}\t#{@nmuxlinux_project}\t#{@nmuxlinux_message}\t#{@nmuxlinux_status_at}';
     const rows = normalizeRows(parseRows(t(['list-windows', '-t', SESSION, '-F', fmt])), now);
@@ -524,7 +551,9 @@ function render({ forceScan = false } = {}) {
       try { writeAtomic(CLICKMAP_PATH, clickmap); } catch {}
       __lastClickmap = clickmap;
     }
-    const frameOut = diffFrame(lines);
+    // Clip to the pane height: writing more lines than rows scrolls the
+    // alt-screen (the exact "list sticks to the top" bug). Never emit > h lines.
+    const frameOut = diffFrame(lines.length > h ? lines.slice(0, h) : lines);
     if (frameOut) process.stdout.write(frameOut);
     if (forceScan || now >= __nextStateAt) {
       persistOpen(rows);

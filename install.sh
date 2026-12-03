@@ -209,8 +209,8 @@ cat <<MSG
     nmux-linux session whose first window is the most-recent project
     in ~/projects (or whichever project you ran \`nmux-linux open <path>\`
     on last).
-  - Click sidebar rows to switch / close projects, click "+ new project"
-    to register a path, "⊗ kill nmux-linux" to tear down the session.
+  - The nmux frame is mouse-locked: use M-1..9 to switch projects,
+    prefix C to add/open, and prefix X to close the current project.
 
 Reverse:
   ${SRC_DIR}/uninstall.sh

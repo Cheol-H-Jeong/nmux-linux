@@ -1,0 +1,3 @@
+{"eventId":"bcb661b5-9c54-4de8-ad5a-3845c6a6126d","event":"plan_created","goalIds":["G001"],"timestamp":"2026-07-15T00:14:50.817Z"}
+{"eventId":"f73b7859-4400-4fee-a1d8-93630ac6f351","event":"goal_started","goalId":"G001","timestamp":"2026-07-15T00:14:56.896Z"}
+{"eventId":"43230fd6-2a43-460a-81da-a378745fcaab","event":"goal_checkpointed","goalId":"G001","status":"review_blocked","evidence":"Implemented status evidence model; npm test passed 53/53; npm run check passed; installed watcher; live nmux state stable with nomadamas-code done and onpremis running. Review/QA subagents failed due schema EOF, not code findings.","timestamp":"2026-07-15T00:40:52.838Z"}

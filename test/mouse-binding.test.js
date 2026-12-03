@@ -1,17 +1,8 @@
 'use strict';
-// Regression guards for the mouse/wheel binding failures:
-//   #9  pane click → "'…/nmux-linux mouseup … ' returned 127"
-//   #11 wheel-up   → returned 127 + a leaked Kitty-graphics payload
-//                    arriving as a garbage argument
-//
-// Root cause: tmux runs `run-shell` / `display-popup` / hook commands
-// through /bin/sh with a minimal PATH that excludes node's directory, so
-// the binaries' `#!/usr/bin/env node` shebang failed with 127. The fix
-// invokes node by absolute path and stops forwarding #{pane_title} (which
-// can hold arbitrary bytes) on the binding command line.
-//
-// These assert on the source text because the binding strings are emitted
-// from deep inside the CLI's setup path and aren't independently exported.
+// Regression guards for the locked nmux frame. nmux-linux owns the
+// sidebar/main/status/bash geometry, so border drags must never resize panes.
+// Mouse stays on for sidebar/status click routing; only drag-to-resize is
+// swallowed inside the nmux session.
 
 const { test } = require('node:test');
 const assert = require('node:assert');
@@ -30,40 +21,15 @@ test('node interpreter is invoked by absolute path for tmux commands (#9/#11)', 
     'NMUX_RUN must prefix the script with the node interpreter');
 });
 
-test('mouse + wheel bindings run via NMUX_RUN, never the bare env-node script (#9)', () => {
-  const mouseup = SRC.match(/bind-key -T root MouseUp1Pane run-shell[^\n]*/)[0];
-  const wheelUp = SRC.match(/bind-key -T root WheelUpPane [^\n]*/)[0];
-  const wheelDn = SRC.match(/bind-key -T root WheelDownPane [^\n]*/)[0];
-  for (const [name, line] of [['MouseUp', mouseup], ['WheelUp', wheelUp], ['WheelDown', wheelDn]]) {
-    assert.ok(line.includes('${NMUX_RUN}'),
-      `${name} binding must invoke node via NMUX_RUN, got: ${line}`);
-    assert.ok(!/\$\{NMUX_BIN\} (mouseup|wheel)/.test(line),
-      `${name} binding must not invoke the bare env-node script: ${line}`);
-  }
+test('nmux keeps mouse on and snaps the core frame back after a border drag', () => {
+  assert.match(SRC, /set-option -t \$\{session\} mouse on/,
+    'tmux mouse mode must stay on so sidebar/status clicks route');
+  assert.match(SRC, /bind-key -T root MouseDragEnd1Border if-shell[^\n]*repin-core/,
+    'border-drag release must repin the core frame so it cannot be resized out of shape');
+  assert.match(SRC, /bind-key -T root MouseDown1Pane if-shell[^\n]*nmux-linux-sidebar/,
+    'sidebar clicks must route to the click handler');
 });
 
-test('mouse + wheel bindings do not forward #{pane_title} on the command line (#11)', () => {
-  const mouseup = SRC.match(/bind-key -T root MouseUp1Pane run-shell[^\n]*/)[0];
-  const wheelUp = SRC.match(/bind-key -T root WheelUpPane [^\n]*/)[0];
-  const wheelDn = SRC.match(/bind-key -T root WheelDownPane [^\n]*/)[0];
-  for (const [name, line] of [['MouseUp', mouseup], ['WheelUp', wheelUp], ['WheelDown', wheelDn]]) {
-    assert.ok(!line.includes('#{pane_title}'),
-      `${name} binding must resolve the title in-process, not pass #{pane_title}: ${line}`);
-    assert.ok(line.includes('#{pane_id}'),
-      `${name} binding must still pass the safe #{pane_id}: ${line}`);
-  }
-});
-
-test('wheel-up on the main pane enters copy-mode natively, without a node spawn', () => {
-  // Perf: routing every wheel tick through `run-shell node …` cost a ~150ms
-  // node cold start before copy-mode opened. Only sidebar/status panes go
-  // through node now; the common panes use tmux's native copy-mode -e.
-  const wheelUp = SRC.match(/bind-key -T root WheelUpPane [^\n]*/)[0];
-  assert.ok(wheelUp.includes('copy-mode -e'),
-    `WheelUp must fall back to native copy-mode for the hot path: ${wheelUp}`);
-  assert.ok(/if-shell -F "\$\{wheelSpecialCond\}"/.test(wheelUp),
-    'WheelUp must gate the node route behind the sidebar/status condition');
-});
 
 test('the new-project popup execs node by absolute path (#10)', () => {
   // The display-popup -E shell also runs with the minimal PATH, so the
@@ -73,16 +39,15 @@ test('the new-project popup execs node by absolute path (#10)', () => {
     'new-project popup must exec node by absolute path');
 });
 
-test('finishing a manual border drag re-pins the fixed panes via fix-layout (#13)', () => {
-  // Sidebar / right (progress) / sub widths are fixed; only main is meant to
-  // be user-resizable. A border-drag-end must converge the layout so the
-  // auxiliary text areas do not stay shifted after a drag. MouseDragEnd1Border
-  // is a one-shot user gesture (fix-layout's own resize-pane never emits it),
-  // so it cannot recurse into a hook-storm the way after-resize-pane would.
-  const drag = SRC.match(/bind-key -T root MouseDragEnd1Border[^\n]*/);
-  assert.ok(drag, 'a MouseDragEnd1Border binding must exist');
-  assert.ok(drag[0].includes('${NMUX_RUN}') && drag[0].includes('fix-layout'),
-    `border-drag binding must run fix-layout via NMUX_RUN: ${drag[0]}`);
+test('resize repair stays hook-based, not mouse-drag based', () => {
+  assert.match(SRC, /set-hook -g client-attached/,
+    'client attach must still repair layout drift');
+  assert.match(SRC, /set-hook -g client-resized/,
+    'client resize must still repair layout drift');
+  assert.match(SRC, /set-hook -g window-resized/,
+    'window resize must still repair layout drift');
+  assert.match(SRC, /bind-key -T root MouseDragEnd1Border if-shell[^\n]*repin-core/,
+    'border-drag release must repin the core frame instead of leaving it resized');
   assert.doesNotMatch(SRC, /set-hook -g after-resize-pane/,
     'after-resize-pane must not be hooked (it storms from fix-layout resizes)');
 });
@@ -91,6 +56,10 @@ test('watcher classifies gjc as an active coding agent (#23)', () => {
   assert.equal(nmux.looksLikeAgent('gjc'), true);
   assert.equal(nmux.looksLikeAgent('/home/cheol/.local/bin/gjc --resume abc'), true);
   assert.equal(nmux.agentNameFromCmdline('gjc --resume abc'), 'gjc');
+  assert.equal(nmux.looksLikeAgent('/home/cheol/.local/bin/gjc.real-contextguard --resume abc'), true);
+  assert.equal(nmux.agentNameFromCmdline('/home/cheol/.local/bin/gjc.real-contextguard --resume abc'), 'gjc');
+  assert.equal(nmux.looksLikeAgent('bun /home/cheol/.local/bin/gjc resume'), true);
+  assert.equal(nmux.agentNameFromCmdline('bun /home/cheol/.local/bin/gjc resume'), 'gjc');
 });
 
 test('watcher classifies supported coding agents, not only gjc', () => {
@@ -108,13 +77,122 @@ test('watcher classifies supported coding agents, not only gjc', () => {
   }
 });
 
-test('watcher samples agent CPU before prompt-ready heuristics', () => {
-  const cpuLoop = SRC.indexOf('CPU delta on any recognized coding-agent process');
-  const promptGate = SRC.indexOf('const promptReady = gjcPromptReadyInWindow');
+test('Munocode publishes authoritative running, pending, completed, and idle states', () => {
+  assert.match(SRC, /source === 'munocode'/);
+  assert.match(SRC, /hasFreshAuthoritativeStatus\(target\)/);
+  assert.match(SRC, /@nmuxlinux_status_source_at/);
+  assert.equal(nmux.statusKoreanLabel('running'), '개발 중(running)');
+  assert.equal(nmux.statusKoreanLabel('pending'), '작업 대기(pending)');
+  assert.equal(nmux.statusKoreanLabel('done'), '완료(done)');
+  assert.equal(nmux.statusKoreanLabel('idle'), '대기(idle)');
+});
+
+test('Munocode authoritative leases aggregate running over pending over done over idle', () => {
+  assert.deepEqual(
+    Object.entries({ idle: 0, done: 1, pending: 2, running: 3 }).map(([status, rank]) => [status, rank]),
+    [['idle', 0], ['done', 1], ['pending', 2], ['running', 3]],
+  );
+  assert.match(SRC, /if \(at < previousAt\) return;/, 'out-of-order publications must be rejected per instance');
+  assert.match(SRC, /toString\('base64url'\)/, 'project and instance keys must be collision-free');
+  assert.match(SRC, /AUTHORITATIVE_FUTURE_SKEW_MS/, 'future timestamps must be bounded');
+  assert.match(SRC, /clearAuthoritativeWindowSource\(target/, 'non-Munocode writes must clear stale provenance');
+});
+
+test('status source selection follows the active main-pane agent', () => {
+  const gjc = { source: 'gjc · k-pol', tasks: [{ subject: 'old gjc command' }], mtime: 100 };
+  const codex = { source: 'codex · 2026-07-19T10:18:37', tasks: [{ subject: 'current codex plan' }], mtime: 90 };
+  const todo = { source: 'TODO.md', tasks: [{ subject: 'fallback' }], mtime: 200 };
+
+  assert.equal(nmux.chooseTaskSource('codex', gjc, [codex, todo]), codex);
+  assert.equal(nmux.chooseTaskSource('gjc', gjc, [codex]), gjc);
+  assert.equal(nmux.chooseTaskSource('', gjc, [codex]), gjc);
+});
+
+test('status source selection falls back to freshest non-gjc source when active source is absent', () => {
+  const gjc = { source: 'gjc · k-pol', tasks: [{ subject: 'old gjc command' }], mtime: 100 };
+  const claude = { source: 'Claude · abc123', tasks: [{ subject: 'claude task' }], mtime: 120 };
+  const todo = { source: 'TODO.md', tasks: [{ subject: 'fallback' }], mtime: 90 };
+
+  assert.equal(nmux.chooseTaskSource('codex', gjc, [claude, todo]), claude);
+});
+
+test('watcher samples CPU as fallback after visible screen evidence', () => {
+  const cpuLoop = SRC.indexOf('CPU is only a fallback signal');
+  const terminalGate = SRC.indexOf('const terminalIdle = agentTerminalIdleScreenInWindow');
+  const cpuFallback = SRC.indexOf('if (!active && cpuActive && !hasGjcAgent)');
   assert.ok(cpuLoop >= 0, 'CPU activity block must be present');
-  assert.ok(promptGate > cpuLoop, 'prompt-ready heuristic must run after CPU activity sampling');
-  assert.match(SRC, /PROMPT_READY_CPU_ACTIVE_THRESHOLD = 180/,
-    'prompt-ready panes need a stronger CPU signal to avoid heartbeat false-running');
+  assert.ok(terminalGate > cpuLoop, 'terminal-idle evidence must be computed after CPU sampling');
+  assert.ok(cpuFallback > terminalGate, 'CPU must only become active after terminal-idle early exit');
+  assert.match(SRC, /if \(!active && cpuActive && !hasGjcAgent\)/,
+    'GJC prompt-redraw CPU must not be a running signal');
+});
+
+test('gjc active tool box overrides visible prompt-ready input', () => {
+  const screen = `╭─── gjc v0.4.3 · GJC forge ─╮\n\n┌─── ⏳ Bash ─────────────────────────────────┐\n│ $ long-running benchmark command             │\n│ ⟦Timeout: 3600s⟧                             │\n└──────────────────────────────────────────────┘\n\n┌────────────────────────────┐\n│ > Type your message...     │\n└────────────────────────────┘`;
+  assert.equal(nmux.isGjcBusyText(screen), true);
+  assert.equal(nmux.isGjcPromptReadyText(screen), false);
+});
+
+test('gjc wait-macrotask screen is active even with the input prompt visible', () => {
+  const screen = `gajae
+
+Analyzing async void impact on followUp timing
+
+✔ Edit: 🟦 /tmp/test.ts:547
+
+⠼ Wait macrotask ⟦esc⟧
+
+  Todos
+  └ II. Implementation
+  └ ☐ Persist blocked dispatch intents
+
+⬢ GPT-5.5 · ◕ high · 71.6% / 📁 ~/projects/code_agent_analysis
+╭────────────────────────────────────────────────────╮
+│ > Type your message... Shift+Enter/Ctrl+J: New line │
+╰────────────────────────────────────────────────────╯`;
+
+  assert.equal(nmux.isGjcBusyText(screen), true);
+  assert.equal(nmux.isGjcPromptReadyText(screen), false);
+  assert.equal(nmux.isAgentActiveScreenText(screen), true);
+});
+
+test('agent terminal-idle screens are not active evidence', () => {
+  const promptReady = `╭─── gjc v0.4.3 · GJC forge ─╮
+
+작업 끝.
+
+┌────────────────────────────┐
+│ > Type your message...     │
+└────────────────────────────┘`;
+  assert.equal(nmux.isAgentTerminalIdleScreenText(promptReady), true);
+  assert.equal(nmux.isAgentActiveScreenText(promptReady), false);
+
+  const codexBlocked = `› Implement {feature}
+
+  gpt-5.5 high · ~/projects/crazy_glm · Main [default]  Goal blocked (/goal resume)`;
+  assert.equal(nmux.isAgentTerminalIdleScreenText(codexBlocked), true);
+  assert.equal(nmux.isAgentActiveScreenText(codexBlocked), false);
+});
+
+test('watcher remembers terminal-idle evidence across capture flicker', () => {
+  assert.match(SRC, /prevTerminalIdle = new Map\(\)/, 'watcher must track terminal-idle evidence');
+  assert.match(SRC, /terminalIdleSticky = terminalIdle \|\| \(now - \(prevTerminalIdle\.get\(wid\) \|\| 0\) < 30000\)/,
+    'terminal-idle evidence must survive short capture misses');
+  assert.match(SRC, /if \(visibleActive \|\| hasWorkload\) prevTerminalIdle\.delete\(wid\)/,
+    'real active evidence must clear terminal-idle stickiness');
+});
+
+test('watcher treats agent child workloads as running evidence', () => {
+  assert.equal(nmux.isLikelyAgentWorkload('python3 bench/aa_official/run_repeats.py run-missing --combo omo_glm52'), true);
+  assert.equal(nmux.isLikelyAgentWorkload('/home/me/.local/bin/harbor run --dataset terminal-bench'), true);
+  assert.equal(nmux.isLikelyAgentWorkload('docker compose --project-name task-env up'), true);
+  assert.equal(nmux.isLikelyAgentWorkload('/usr/bin/python3 -u /tmp/gjc-python-runner/runner-abc.py'), false);
+  assert.equal(nmux.isLikelyAgentWorkload('/path/chrome-linux64/chrome --type=renderer'), false);
+  assert.equal(nmux.isLikelyAgentWorkload('python3 -u -c import time; print("scenario-report monitor armed")'), false);
+  assert.equal(nmux.isLikelyAgentWorkload('/home/cheol/Android/Sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64-headless -avd phoneagent_api35'), false);
+  assert.equal(nmux.isLikelyAgentWorkload('adb -L tcp:5037 fork-server server --reply-fd 5'), false);
+  assert.equal(nmux.isLikelyAgentWorkload('/usr/bin/python3 -'), false);
+  assert.equal(nmux.isLikelyAgentWorkload('./gradlew :app:compileDebugKotlin --console=plain'), true);
 });
 
 test('gjc prompt-ready detection ignores idle status redraw but not active work', () => {

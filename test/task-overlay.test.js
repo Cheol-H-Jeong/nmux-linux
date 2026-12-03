@@ -24,6 +24,21 @@ test('parseGjcUserMessages extracts only user-typed messages, trimmed and ordere
   assert.ok(msgs.every(m => m.status === 'message'));
 });
 
+test('parseCodexUserMessages falls back to user prompts when no plan exists', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-test-'));
+  const fp = path.join(dir, 'rollout.jsonl');
+  const recs = [
+    { type: 'session_meta', payload: { cwd: '/tmp/proj' } },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context>ignored</environment_context>' }] } },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'READ-ONLY REVIEW. Project: /tmp/proj. Check secrets.' }] } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] } },
+  ];
+  fs.writeFileSync(fp, recs.map(r => JSON.stringify(r)).join('\n') + '\n');
+
+  const tasks = overlay.parseCodexUserMessages(fp, fs.statSync(fp));
+  assert.deepEqual(tasks, [{ status: 'message', subject: 'READ-ONLY REVIEW. Project: /tmp/proj. Check secrets.', order: 0 }]);
+});
+
 test('clipToCells truncates by terminal display width, not code-unit length', () => {
   // 10 Korean syllables = 20 cells. Fits within 24, must not be clipped.
   assert.equal(overlay.clipToCells('가나다라마바사아자차', 24), '가나다라마바사아자차');
@@ -116,6 +131,25 @@ test('sanitizeTitle drops kitty-graphics APC blobs that leak into pane_title', (
   assert.equal(overlay.sanitizeTitle('nmux-linux-sidebar'), 'nmux-linux-sidebar');
   assert.equal(overlay.sanitizeTitle('myproject-status'), 'myproject-status');
   assert.equal(overlay.sanitizeTitle(''), '');
+});
+
+test('task-overlay pane self-titles via OSC-2 so it is never seen untitled', () => {
+  // Regression: a status pane used to be created by split-window and titled by
+  // a separate select-pane -T a moment later. A resize-hook fix-layout landing
+  // in that gap saw an untitled overlay pane, concluded "no status pane", and
+  // split a duplicate. The pane now sets its own `-status` title from inside
+  // (OSC-2) the instant its shell starts, closing that gap.
+  const cmd = overlay.taskOverlayPaneCmd('/home/x/proj', 'proj-status');
+  // OSC-2 set-title sequence carrying the exact -status title is present...
+  assert.match(cmd, /\\033]2;/);          // ESC ] 2 ; (printf octal escapes)
+  assert.match(cmd, /proj-status/);       // the title tmux will capture
+  assert.ok(cmd.includes('task-overlay --cwd'), 'still launches the overlay');
+  // ...and it precedes the exec so the title is set before the daemon starts.
+  assert.ok(cmd.indexOf(']2;') < cmd.indexOf('task-overlay'), 'title set before exec');
+  // Title is optional: legacy callers with no title just launch the overlay.
+  const bare = overlay.taskOverlayPaneCmd('/home/x/proj', '');
+  assert.ok(!bare.includes(']2;'), 'no title → no OSC sequence');
+  assert.ok(bare.includes('task-overlay --cwd'));
 });
 
 test('graphics-blob title resolves to main pane, not a reserved role', () => {

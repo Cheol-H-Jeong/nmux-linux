@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "brief": "@goal: Redesign nmux status evidence model\nReanalyze nmux-linux project status detection end-to-end and replace ad-hoc OR heuristics with a stable evidence model that classifies each project pane as running only when there is current active agent work or explicit build/test/benchmark work, and classifies prompt-ready or blocked/finished panes with only daemon infrastructure as not running. Preserve true positives for nomadamas-code/onpremis active work and false-negative prevention for active GJC tool boxes. Add regression tests and install with the required no-config install flags.",
+  "gjcGoalMode": "aggregate",
+  "gjcObjective": "Complete the durable ultragoal plan in .gjc/ultragoal/goals.json, including later accepted/appended stories, under the original brief constraints; use .gjc/ultragoal/ledger.jsonl as the audit trail.",
+  "goals": [
+    {
+      "id": "G001",
+      "title": "Redesign nmux status evidence model",
+      "objective": "Reanalyze nmux-linux project status detection end-to-end and replace ad-hoc OR heuristics with a stable evidence model that classifies each project pane as running only when there is current active agent work or explicit build/test/benchmark work, and classifies prompt-ready or blocked/finished panes with only daemon infrastructure as not running. Preserve true positives for nomadamas-code/onpremis active work and false-negative prevention for active GJC tool boxes. Add regression tests and install with the required no-config install flags.",
+      "status": "review_blocked",
+      "createdAt": "2026-07-15T00:14:50.813Z",
+      "updatedAt": "2026-07-15T00:40:52.836Z",
+      "startedAt": "2026-07-15T00:14:56.895Z",
+      "evidence": "Implemented status evidence model; npm test passed 53/53; npm run check passed; installed watcher; live nmux state stable with nomadamas-code done and onpremis running. Review/QA subagents failed due schema EOF, not code findings."
+    }
+  ],
+  "createdAt": "2026-07-15T00:14:50.813Z",
+  "updatedAt": "2026-07-15T00:40:52.836Z"
+}

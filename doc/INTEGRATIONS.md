@@ -88,9 +88,7 @@ nmux-linux uses a single tmux session named `nmux-linux`. It coexists
 with any other tmux sessions you have. Bindings installed by
 nmux-linux:
 
-- `MouseDown1Pane` (root table) — global key, but the bound command
-  is gated on `session_name == nmux-linux && pane_title == nmux-linux-sidebar`,
-  so other sessions retain default click behavior.
+- `mouse off` — the `nmux-linux` session deliberately disables tmux mouse input so pane clicks cannot select panes and border drags cannot resize the fixed sidebar/main/status/bash frame.
 - `prefix C` — overridden in the prefix table, calls
   `nmux-linux prompt`.
 - `prefix X` — overridden in the prefix table, calls
